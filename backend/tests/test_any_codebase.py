@@ -228,9 +228,8 @@ def test_csharp_usings_static_receivers_aliases_and_instantiation():
     post = 'function:src/Web/OrderController.cs::Shop.Web.OrderController.Post()'
     create = 'function:src/Core/Models/Order.cs::Shop.Core.Models.Order.Create()'
     calls = edge(graph, 'calls', post)
-    assert [e['properties']['resolution'] for e in calls if e['target'] == create] == ['static_receiver']
-    # `order.Create()` goes through an instance field: its type is not inferred.
-    assert sum(1 for e in calls if not e['properties']['resolved']) == 1
+    # `Order.Create()` names the type; `order.Create()` goes through a typed field.
+    assert sorted(e['properties']['resolution'] for e in calls if e['target'] == create) == ['declared_type', 'static_receiver']
     assert edge(graph, 'instantiates', post, 'class:src/Core/Models/Order.cs::Shop.Core.Models.Order')
     assert edge(graph, 'inherits_from', 'class:src/Web/OrderController.cs::Shop.Web.Clock',
                 'class:src/Core/Services/IClock.cs::Shop.Core.Services.IClock')
@@ -252,3 +251,62 @@ def test_malformed_and_dtd_manifests_are_reported_not_fatal():
     statuses = {n['properties']['path']: n['properties']['parse_status'] for n in graph['nodes'] if n['type'] == 'file'}
     assert statuses['Bad.csproj'] == 'partial' and statuses['Evil.csproj'] == 'partial'
     assert statuses['A.cs'] == 'parsed'
+
+
+def test_typed_receivers_inherited_methods_and_untyped_receivers():
+    graph = analyze([('Svc.cs', '''namespace App;
+public interface IRepo { void Save(int id); }
+public class BaseService { protected void Log(string m) { } }
+public class OrderService : BaseService {
+    private readonly IRepo repo;
+    public void Place(IRepo other, int id) {
+        var helper = new OrderService();
+        repo.Save(id); other.Save(id); helper.Log("x"); dynamicThing.Save(id);
+    }
+}''')])
+    place = 'function:Svc.cs::App.OrderService.Place(IRepo,int)'
+    calls = {e['target']: e['properties'] for e in edge(graph, 'calls', place)}
+    save = 'function:Svc.cs::App.IRepo.Save(int)'
+    log = 'function:Svc.cs::App.BaseService.Log(string)'
+    assert calls[save]['resolution'] == 'declared_type' and calls[log]['resolved']
+    assert sum(1 for e in edge(graph, 'calls', place) if e['target'] == save) == 2
+    assert any(not p['resolved'] for p in calls.values())
+
+
+def test_cpp_macros_header_static_inline_and_shared_library_nodes():
+    graph = analyze([
+        ('sds.h', '#define SDS_MAX 1024\n#define sdsAssert(x) do { } while (0)\nstatic inline int sdslen(const char *s) { return 0; }'),
+        ('a.c', '#include "sds.h"\n#include <stdio.h>\nint a(void) { sdsAssert(1); printf("x"); return sdslen("x"); }'),
+        ('b.c', '#include <stdio.h>\nint b(void) { printf("y"); return 0; }'),
+        ('c.c', 'static int sdslen(const char *s) { return 1; }\nint c(void) { return sdslen("z"); }'),
+    ])
+    a_calls = {e['target']: e['properties'] for e in edge(graph, 'calls', 'function:a.c::a()')}
+    assert a_calls['function:sds.h::sdslen(const char *)']['resolved']
+    assert a_calls['macro:sds.h::sdsAssert']['resolution'] == 'macro'
+    assert edge(graph, 'calls', 'function:c.c::c()', 'function:c.c::sdslen(const char *)')
+    # One shared node per platform header and library function.
+    assert edge(graph, 'imports', 'module:a.c', 'external:cpp:header:stdio.h')
+    assert edge(graph, 'imports', 'module:b.c', 'external:cpp:header:stdio.h')
+    assert edge(graph, 'calls', 'function:b.c::b()', 'external:cpp:printf')
+    printf = next(n for n in graph['nodes'] if n['id'] == 'external:cpp:printf')
+    assert printf['properties']['reason'] == 'external_library'
+
+
+def test_namespace_macros_specifier_macros_inline_namespaces_and_variadics():
+    graph = analyze([
+        ('lib/config.h', '#define LIB_BEGIN_NAMESPACE \\\n  namespace lib { inline namespace v2 {\n'
+         '#define LIB_END_NAMESPACE }}\n#define LIB_API __attribute__((visibility("default")))\n#define LIB_INLINE inline\n'),
+        ('lib/api.h', '#include "config.h"\nLIB_BEGIN_NAMESPACE\nLIB_API int log_all(const char* fmt, ...);\n'
+         'LIB_INLINE int twice(int x) { return x * 2; }\nLIB_END_NAMESPACE\n'),
+        ('lib/api.cpp', '#include "api.h"\nLIB_BEGIN_NAMESPACE\nint log_all(const char* fmt, ...) { return twice(1); }\nLIB_END_NAMESPACE\n'),
+        ('main.cpp', '#include "lib/api.h"\nint main() { return lib::log_all("x", 1, 2) + lib::twice(2); }'),
+    ])
+    files = {n['properties']['path']: n['properties']['parse_status'] for n in graph['nodes'] if n['type'] == 'file'}
+    assert files['lib/api.h'] == 'parsed' and files['lib/api.cpp'] == 'parsed'
+    calls = {e['target'] for e in edge(graph, 'calls', 'function:main.cpp::main()') if e['properties']['resolved']}
+    assert any('lib.log_all' in target and 'api.cpp' in target for target in calls)
+    assert any('lib.twice' in target for target in calls)
+    assert edge(graph, 'implemented_by')
+    # Source line numbers are preserved by macro expansion.
+    twice = next(n for n in graph['nodes'] if n['type'] == 'function' and n['label'] == 'twice')
+    assert twice['properties']['start'] == 4

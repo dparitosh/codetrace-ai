@@ -100,6 +100,77 @@ def parse_using(raw, language):
     return result
 
 
+INFERRED_TYPES = {'var', 'auto', 'dynamic', 'decltype(auto)'}
+
+
+def declared_type(type_node, declarator_node=None):
+    """Static type of a declaration, or the constructed type for ``var``/``auto``."""
+    value = generic_free(qualified(text(type_node))) if type_node is not None else ''
+    if value in INFERRED_TYPES or not value:
+        if declarator_node is None:
+            return None
+        stack = list(declarator_node.named_children)
+        while stack:
+            child = stack.pop(0)
+            if child.type in {'object_creation_expression', 'new_expression'}:
+                return generic_free(qualified(text(child.child_by_field_name('type')))) or None
+            if child.type in {'equals_value_clause', 'init_declarator'}:
+                stack.extend(child.named_children)
+        return None
+    return value.rstrip('?*& ').split(' ')[-1] or None
+
+
+MACRO_DEFINE = re.compile(r'^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?![\w(])[ \t]*((?:[^\n\\]|\\\r?\n|\\[^\n])*)$', re.M)
+SPECIFIER_BODY = re.compile(r'^(?:\s*(?:inline|static|constexpr|consteval|constinit|extern|explicit|virtual|noexcept|'
+                            r'const|volatile|__forceinline|__inline|__cdecl|__stdcall|__fastcall|"C"|'
+                            r'__declspec\s*\([^()]*\)|__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)|\[\[[^\]]*\]\]))*\s*$')
+BLOCK_BODY = re.compile(r'^[\s\w:]*(?:namespace\b[\w\s:{]*|[{}\s]+)$')
+
+
+class MacroTable:
+    """Project object-like macros that hide declarations from a syntax parser.
+
+    Only two shapes are expanded, both safe without a full preprocessor:
+    specifier macros whose bodies are empty or only keywords/attributes
+    (``FMT_API``, ``DLLEXPORT``) are blanked to same-length spaces, and
+    namespace/brace block macros (``FMT_BEGIN_NAMESPACE``) written on their own
+    line are replaced by their single-line body. Line numbers never change.
+    """
+
+    def __init__(self, sources):
+        definitions = {}
+        for source in sources:
+            if '#' not in source or 'define' not in source:
+                continue
+            for name, body in MACRO_DEFINE.findall(source):
+                definitions.setdefault(name, set()).add(' '.join(re.sub(r'\\\r?\n', ' ', body).split()))
+        self.specifiers = sorted(name for name, bodies in definitions.items()
+                                 if all(SPECIFIER_BODY.match(body) for body in bodies))[:5000]
+        blocks = {}
+        for name, bodies in definitions.items():
+            shaped = [body for body in bodies if body and BLOCK_BODY.match(body) and ('{' in body or '}' in body)]
+            if len(shaped) == 1 and all(body == shaped[0] or not body for body in bodies):
+                blocks[name] = shaped[0]
+        self.blocks = dict(sorted(blocks.items())[:2000])
+        self._specifier = re.compile(r'\b(?:' + '|'.join(map(re.escape, self.specifiers)) + r')\b') if self.specifiers else None
+        self._block = re.compile(r'^([ \t]*)(' + '|'.join(map(re.escape, self.blocks)) + r')[ \t]*;?[ \t]*$', re.M) if self.blocks else None
+
+    def __bool__(self):
+        return bool(self._specifier or self._block)
+
+    def apply(self, source):
+        lines = source.split('\n')
+        for index, line in enumerate(lines):
+            if line.lstrip().startswith('#'):
+                continue
+            if self._block is not None:
+                line = self._block.sub(lambda m: m.group(1) + self.blocks[m.group(2)], line)
+            if self._specifier is not None:
+                line = self._specifier.sub(lambda m: ' ' * len(m.group(0)), line)
+            lines[index] = line
+        return '\n'.join(lines)
+
+
 def family(language):
     """C and C++ share one linkage namespace (headers, extern "C")."""
     return 'cpp' if language in {'c', 'cpp'} else language
@@ -128,6 +199,8 @@ def scan_native(graph, path, source, file_id):
     except (ImportError, ValueError):
         graph.g.nodes[file_id].attrs.update(language=language, parser_warning='Tree-sitter runtime/grammar unavailable or incompatible; install backend/requirements-local.txt')
         return False
+    if language != 'csharp' and graph.__dict__.get('_macro_table'):
+        source = graph._macro_table.apply(source)
     tree = parser.parse(source.encode('utf-8'))
     root = tree.root_node
     if path.suffix.lower() == '.h' and not CPP_HEADER_MARKERS.search(source):
@@ -179,6 +252,13 @@ def scan_native(graph, path, source, file_id):
                 graph._native_pending.append({'kind': 'import', 'source': module, 'name': target[1:-1], 'path': filename,
                     'local': target.startswith('"'), 'language': language, 'line': node.start_point.row + 1})
             return
+        if node.type in {'preproc_def', 'preproc_function_def'} and language != 'csharp':
+            name = text(node.child_by_field_name('name'))
+            if name:
+                parameters = node.child_by_field_name('parameters')
+                add('macro', name, node, module, '', function_like=node.type == 'preproc_function_def',
+                    parameter_count=len(parameters.named_children) if parameters is not None else 0)
+            return
         if node.type in {'using_directive', 'using_declaration'}:
             using = parse_using(text(node), language)
             if using is None:
@@ -204,8 +284,13 @@ def scan_native(graph, path, source, file_id):
                     'line': node.start_point.row + 1})
         if node.type in {'namespace_definition', 'namespace_declaration'}:
             name = text(node.child_by_field_name('name')) or '(anonymous)'
-            child_owner, child_scope = add('package', name, node, owner, scope, classification='namespace')
             body = node.child_by_field_name('body')
+            if text(node).startswith('inline') and body is not None:
+                # Inline namespaces (versioning, e.g. fmt::v12) are transparent to lookup.
+                for child in body.named_children:
+                    walk(child, owner, scope)
+                return
+            child_owner, child_scope = add('package', name, node, owner, scope, classification='namespace')
             if body is not None:
                 for child in body.named_children:
                     walk(child, child_owner, child_scope)
@@ -250,6 +335,8 @@ def scan_native(graph, path, source, file_id):
                            else scope + '.' + explicit_scope) if len(name_parts) > 1 else scope
             function_id, full = add('function', name_parts[-1], node, owner, owner_scope,
                 parameter_types=types, parameter_count=len(params), has_body=body is not None,
+                variadic=any(p.type == 'variadic_parameter' or '...' in t for p, t in zip(params, types))
+                or (parameters is not None and any(c.type == 'variadic_parameter' or text(c) == '...' for c in parameters.children)),
                 declaration_lines=node.end_point.row - node.start_point.row + 1,
                 implementation_sha256=hashlib.sha256(node.text).hexdigest() if body is not None and not root.has_error else None,
                 fingerprint_basis='native_exact_declaration',
@@ -259,7 +346,8 @@ def scan_native(graph, path, source, file_id):
             for param in params:
                 param_name = text(param.child_by_field_name('name')) or identifier(param.child_by_field_name('declarator'))
                 if param_name:
-                    add('variable', param_name, param, function_id, full, classification='parameter')
+                    add('variable', param_name, param, function_id, full, classification='parameter',
+                        declared_type=declared_type(param.child_by_field_name('type')))
             if body is not None:
                 walk(body, function_id, full, function_id)
             return
@@ -297,16 +385,20 @@ def scan_native(graph, path, source, file_id):
         if node.type == 'variable_declarator':
             name = text(node.child_by_field_name('name'))
             if name:
-                add('variable', name, node, owner, scope, classification='local' if function else 'field')
+                parent_type = node.parent.child_by_field_name('type') if node.parent is not None else None
+                add('variable', name, node, owner, scope, classification='local' if function else 'field',
+                    declared_type=declared_type(parent_type, node))
         elif node.type in {'declaration', 'field_declaration'}:
             for value in ([selected_declarator] if selected_declarator is not None else node.children_by_field_name('declarator')):
                 name = identifier(value)
                 if name:
-                    add('variable', name, value, owner, scope, classification='local' if function else 'field')
+                    add('variable', name, value, owner, scope, classification='local' if function else 'field',
+                        declared_type=declared_type(node.child_by_field_name('type'), value))
         elif node.type == 'property_declaration':
             name = text(node.child_by_field_name('name'))
             if name:
-                add('variable', name, node, owner, scope, classification='property')
+                add('variable', name, node, owner, scope, classification='property',
+                    declared_type=declared_type(node.child_by_field_name('type')))
         for child in ([selected_declarator] if selected_declarator is not None else node.named_children):
             walk(child, owner, scope, function)
 
@@ -391,8 +483,11 @@ def resolve_native(graph):
     include_dirs = graph.__dict__.get('_include_directories', {})
     symbols = {}
     bindings = {}
+    typed = {}
+    simple_names = set()
     modules = {}
     namespaces = {}
+    includes = {}
     for key, node in list(graph.g.nodes.items()):
         if node.attrs.get('extraction') != 'tree_sitter':
             continue
@@ -400,7 +495,11 @@ def resolve_native(graph):
             modules[node.attrs['path']] = key
         if node.type == 'variable':
             bindings.setdefault(node.attrs['owner'], set()).add(node.attrs['name'])
-        if node.type in {'function', 'class', 'package'}:
+            if node.attrs.get('declared_type'):
+                typed.setdefault(node.attrs['owner'], {}).setdefault(node.attrs['name'], node.attrs['declared_type'])
+        if node.type in {'function', 'class', 'package', 'macro'}:
+            simple_names.add(node.attrs['name'])
+        if node.type in {'function', 'class', 'package', 'macro'}:
             symbols.setdefault((family(node.attrs['language']), node.attrs['qualified_name'], node.type), []).append(key)
         if node.type == 'package':
             namespaces.setdefault((family(node.attrs['language']), node.attrs['qualified_name']), []).append(key)
@@ -430,6 +529,66 @@ def resolve_native(graph):
             owner = graph.g.nodes[owner].attrs.get('owner')
         return names
 
+    header_cache = {}
+
+    def visible_headers(path):
+        """Files reachable through resolved #include chains (static inline helpers)."""
+        if path not in header_cache:
+            seen, stack = set(), [path]
+            while stack and len(seen) < 5000:
+                for child in includes.get(stack.pop(), ()):
+                    if child not in seen:
+                        seen.add(child)
+                        stack.append(child)
+            header_cache[path] = seen
+        return header_cache[path]
+
+    def variable_type(source, head):
+        """Declared type of ``head`` visible from function ``source`` (locals, params, fields)."""
+        owner, depth = source, 0
+        while owner in graph.g.nodes and depth < 12:
+            node = graph.g.nodes[owner]
+            found = typed.get(owner, {}).get(head)
+            if found:
+                return found
+            if head in bindings.get(owner, set()):
+                return None  # Bound, but its type is not syntactically known.
+            if node.type == 'class':
+                for base in class_bases(owner):
+                    found = typed.get(base, {}).get(head)
+                    if found:
+                        return found
+            if node.type not in {'function', 'class'}:
+                return None
+            owner, depth = node.attrs.get('owner'), depth + 1
+        return None
+
+    def enclosing_class(source):
+        owner, depth = source, 0
+        while owner in graph.g.nodes and depth < 12:
+            node = graph.g.nodes[owner]
+            if node.type == 'class':
+                return owner
+            if node.type != 'function':
+                return None
+            owner, depth = node.attrs.get('owner'), depth + 1
+        return None
+
+    def class_bases(key, depth=0):
+        if depth > 6:
+            return []
+        bases = [target for target, relation, attrs in graph.g.edges.get(key, [])
+                 if relation == 'inherits_from' and attrs.get('resolved')]
+        return bases + [b for base in bases for b in class_bases(base, depth + 1)]
+
+    def method_on(fact, class_key, member):
+        for owner in [class_key] + class_bases(class_key):
+            qualified_name = graph.g.nodes[owner].attrs['qualified_name']
+            found = candidates({**fact, 'name': qualified_name + '.' + member, 'absolute': True}, 'function')
+            if found:
+                return found
+        return []
+
     def lookup(language, full, kind):
         return symbols.get((family(language), full, kind), [])
 
@@ -449,11 +608,15 @@ def resolve_native(graph):
 
         def filtered(found):
             if kind == 'function':
-                found = [key for key in found if not graph.g.nodes[key].attrs.get('internal_linkage') or graph.g.nodes[key].attrs['path'] == fact['path']]
+                found = [key for key in found if not graph.g.nodes[key].attrs.get('internal_linkage')
+                         or graph.g.nodes[key].attrs['path'] == fact['path']
+                         or graph.g.nodes[key].attrs['path'] in visible_headers(fact['path'])]
                 # Lookup chooses the nearest name before overload compatibility.
                 # An incompatible inner declaration still hides outer functions.
                 if found:
-                    compatible = [key for key in found if graph.g.nodes[key].attrs['parameter_count'] == fact['arity']]
+                    compatible = [key for key in found if graph.g.nodes[key].attrs['parameter_count'] == fact['arity']
+                                  or (graph.g.nodes[key].attrs.get('variadic')
+                                      and fact['arity'] >= graph.g.nodes[key].attrs['parameter_count'] - 1)]
                     if not compatible:
                         return None
                     found = compatible
@@ -477,6 +640,8 @@ def resolve_native(graph):
             imported.extend(key for key in found if key not in imported)
         return imported
 
+    order = {'owns': 0, 'import': 1, 'using': 1, 'inherits_from': 2}
+    facts.sort(key=lambda fact: order.get(fact['kind'], 3))
     for fact in facts:
         if fact['kind'] == 'owns':
             target = graph.g.nodes[fact['target']]
@@ -498,23 +663,59 @@ def resolve_native(graph):
             method = 'namespace' if canonical else 'type'
         elif fact['kind'] == 'calls' and fact.get('receiver'):
             match = []
-            receiver = fact['receiver']
-            if receiver.split('.', 1)[0] not in visible_bindings(fact['source']):
+            receiver = fact['receiver'].removeprefix('this.')
+            head = receiver.split('.', 1)[0]
+            type_name = variable_type(fact['source'], head) if '.' not in receiver else None
+            if type_name:
+                owner_class = candidates({**fact, 'name': type_name}, 'class')
+                if len(owner_class) == 1:
+                    match = method_on(fact, owner_class[0], fact['member'])
+                    method = 'declared_type'
+                elif not owner_class and type_name.rsplit('.', 1)[-1] not in simple_names:
+                    method = 'external_type'  # Receiver's declared type is outside the analysed source.
+            elif head not in visible_bindings(fact['source']):
                 owner_class = candidates({**fact, 'name': receiver}, 'class')
                 if len(owner_class) == 1:
-                    qualified_name = graph.g.nodes[owner_class[0]].attrs['qualified_name']
-                    match = candidates({**fact, 'name': qualified_name + '.' + fact['member'], 'absolute': True}, 'function')
+                    match = method_on(fact, owner_class[0], fact['member'])
                     method = 'static_receiver'
         else:
             kind = {'calls': 'function', 'inherits_from': 'class', 'instantiates': 'class'}.get(fact['kind'], 'package')
             match = candidates(fact, kind)
+            if not match and fact['kind'] == 'calls' and '.' not in fact['name'] and not fact['name'].startswith('?'):
+                enclosing = enclosing_class(fact['source'])
+                if enclosing and fact['name'] not in visible_bindings(fact['source']):
+                    # Unqualified call to a member inherited from a base class.
+                    match = [key for base in class_bases(enclosing)
+                             for key in method_on(fact, base, fact['name'])][:2]
+                    method = 'inherited_member'
+            if not match and fact['kind'] == 'calls' and family(fact['language']) == 'cpp' and '.' not in fact['name']:
+                macros = lookup(fact['language'], fact['name'], 'macro')
+                near = [key for key in macros if graph.g.nodes[key].attrs['path'] == fact['path']
+                        or graph.g.nodes[key].attrs['path'] in visible_headers(fact['path'])]
+                match = near or macros
+                method = 'macro'
+        if fact['kind'] == 'import' and len(match) == 1:
+            includes.setdefault(fact['path'], set()).add(graph.g.nodes[match[0]].attrs['path'])
         resolved = len(match) == 1
         if resolved:
             target = match[0]
         else:
-            target = f"external:{fact['language']}:{fact['path']}:{fact['name']}"
-            reason = 'ambiguous' if len(match) > 1 else ('system_or_external' if method == 'system_or_external' else 'not_resolved')
-            graph.g.upsert_node(target, 'external_symbol', name=fact['name'].lstrip('?'),
+            bare = fact['name'].lstrip('?')
+            simple = (fact.get('member') or bare.rsplit('.', 1)[-1])
+            language = family(fact['language'])
+            if len(match) > 1:
+                target, reason = f"external:{fact['language']}:{fact['path']}:{fact['name']}", 'ambiguous'
+            elif fact['kind'] == 'import' and method == 'system_or_external':
+                target, reason = f'external:{language}:header:{bare}', 'system_or_external'
+            elif fact['kind'] == 'using':
+                target, reason = f'external:{language}:namespace:{bare}', 'external_namespace'
+            elif fact['kind'] != 'import' and (simple not in simple_names or method == 'external_type'):
+                # Nothing in the analysed source declares this name: a platform,
+                # framework or library symbol. One shared node per name.
+                target, reason = f'external:{language}:{bare}', 'external_library'
+            else:
+                target, reason = f"external:{fact['language']}:{fact['path']}:{fact['name']}", 'not_resolved'
+            graph.g.upsert_node(target, 'external_symbol', name=bare,
                 language=fact['language'], resolved=False, reason=reason)
         graph.g.add_edge(fact['source'], target, 'imports' if fact['kind'] in {'import', 'using'} else fact['kind'],
                          name=fact['name'].lstrip('?'), start=fact.get('line'), resolved=resolved,

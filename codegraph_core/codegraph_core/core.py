@@ -6,6 +6,7 @@ import hashlib
 import re
 import symtable
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -142,6 +143,7 @@ class CodeGraph:
         resolve_native(self)
         resolve_hdl(self)
         self.__dict__.pop('_include_directories', None)
+        self.__dict__.pop('_macro_table', None)
 
     def scan(self, paths: List[str], excludes: Optional[List[str]] = None, *, reset: bool = True):
         excluded = set(self.config.excludes) | set(excludes or [])
@@ -151,7 +153,7 @@ class CodeGraph:
             self._native_pending.clear()
             for pending in self._hdl_pending.values():
                 pending.clear()
-            for transient in ('_project_pending', '_native_usings', '_include_directories'):
+            for transient in ('_project_pending', '_native_usings', '_include_directories', '_macro_table'):
                 self.__dict__.pop(transient, None)
         start = time.time()
         files_scanned = 0
@@ -193,10 +195,16 @@ class CodeGraph:
             self._native_pending.clear()
             for pending in self._hdl_pending.values():
                 pending.clear()
-            for transient in ('_project_pending', '_native_usings', '_include_directories'):
+            for transient in ('_project_pending', '_native_usings', '_include_directories', '_macro_table'):
                 self.__dict__.pop(transient, None)
         start = time.time()
         files_scanned = 0
+        from .native_scanner import LANGUAGES, MacroTable
+        table = MacroTable(str(item.get('content', '')) for item in sources
+                           if Path(str(item.get('path', ''))).suffix.lower() in LANGUAGES
+                           and Path(str(item.get('path', ''))).suffix.lower() != '.cs')
+        if table:
+            self._macro_table = table
         for source_file in sources:
             name = str(source_file.get("path", "untitled"))
             content = str(source_file.get("content", ""))
@@ -249,8 +257,12 @@ class CodeGraph:
         # matching Python's byte-source decoding before parsing its text.
         source = source.removeprefix('\ufeff')
         try:
-            tree = ast.parse(source)
-            symbol_table = symtable.symtable(source, str(p), 'exec')
+            with warnings.catch_warnings():
+                # Analysed code is not executed; its SyntaxWarnings (e.g. invalid
+                # escape sequences) are not CodeTrace diagnostics.
+                warnings.simplefilter('ignore', SyntaxWarning)
+                tree = ast.parse(source)
+                symbol_table = symtable.symtable(source, str(p), 'exec')
         except (SyntaxError, ValueError):
             self.g.nodes[file_id].attrs['parse_status'] = 'failed'
             self._scan_generic_file(p, source, file_id)
