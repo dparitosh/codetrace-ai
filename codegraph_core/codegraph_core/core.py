@@ -146,7 +146,9 @@ class CodeGraph:
         from .generic_scanner import resolve_generic
         from .native_scanner import resolve_native
         from .hdl_scanner import resolve_hdl
+        from .python_resolver import resolve_python
         self.__dict__.pop('_include_directories', None)
+        resolve_python(self)
         resolve_projects(self)
         resolve_generic(self)
         resolve_native(self)
