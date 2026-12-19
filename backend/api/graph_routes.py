@@ -139,7 +139,7 @@ def build_graph_from_files(request: LocalGraphRequest) -> Dict[str, Any]:
     if not summary['files']:
         raise HTTPException(422, 'No supported source files were selected')
     digest = hashlib.sha256(json.dumps(sorted((file.path, hashlib.sha256(file.content.encode()).hexdigest()) for file in request.files)).encode()).hexdigest()
-    result = _serialize_graph(graph, {**summary, "source_digest": digest, "source": "local_folder", "analysis_profile": request.profile, "selected_files": len(request.files), "selected_bytes": payload_size, "source_paths": [file.path for file in request.files]})
+    result = _serialize_graph(graph, {**summary, "source_digest": digest, "source": "local_folder", "analysis_profile": request.profile, "selected_files": len(request.files), "selected_bytes": payload_size, "source_paths": [file.path for file in request.files], "source_file_digests": {file.path: hashlib.sha256(file.content.encode()).hexdigest() for file in request.files}})
     from api.quality_routes import assess_graph_quality
     from api.security_routes import scan_local_source
     scanned_paths = {node['properties']['path'] for node in result['nodes'] if node['type'] == 'file'}
@@ -162,6 +162,7 @@ def build_graph_from_directory(directory: Path, source: str, project_url: Option
     files = []
     total = 0
     skipped = {'unsupported': 0, 'non_utf8': 0, 'symlinks': 0, 'excluded_directories': 0}
+    unsupported_extensions = {}
     def unreadable_directory(error):
         raise HTTPException(422, 'Source folder contains an unreadable directory') from error
     for current, directories, names in os.walk(directory, followlinks=False, onerror=unreadable_directory):
@@ -177,6 +178,9 @@ def build_graph_from_directory(directory: Path, source: str, project_url: Option
                 continue
             if path.suffix.lower() not in config.allowed_extensions():
                 skipped['unsupported'] += 1
+                extension = path.suffix.lower() or '(no extension)'
+                # Counts only: never open or retain excluded configuration contents.
+                unsupported_extensions[extension] = unsupported_extensions.get(extension, 0) + 1
                 continue
             try:
                 if path.stat().st_size > config.max_file_size:
@@ -200,6 +204,14 @@ def build_graph_from_directory(directory: Path, source: str, project_url: Option
         raise HTTPException(status_code=422, detail="No supported UTF-8 source files found")
     graph = build_graph_from_files(LocalGraphRequest(files=files))
     graph['metadata'].update(source=source, project_url=project_url, skipped=skipped)
+    graph['metadata']['source_coverage'] = {
+        'configured_extensions': sorted(config.allowed_extensions()),
+        'captured_extensions': sorted({Path(file.path).suffix.lower() for file in files}),
+        'unsupported_extension_counts': dict(sorted(unsupported_extensions.items())),
+        'excluded_directories': sorted(config.excludes),
+        'excluded_directory_contents_inventoried': False,
+        'configuration_contract_analysis': 'not_performed; explicit OpenAPI artifacts are classified separately',
+    }
     return graph
 
 
