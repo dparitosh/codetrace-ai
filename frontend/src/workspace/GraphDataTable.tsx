@@ -6,7 +6,7 @@ import { domainOf, TraceGraph, TraceNode } from './types'
 import NodeBadge from './NodeBadge'
 
 ModuleRegistry.registerModules([ClientSideRowModelModule, PaginationModule, TextFilterModule])
-const tableTheme = themeQuartz.withParams({ backgroundColor: 'var(--ct-surface)', foregroundColor: 'var(--ct-text)', borderColor: 'var(--ct-border)', headerBackgroundColor: 'var(--ct-background)' })
+const tableTheme = themeQuartz.withParams({ backgroundColor: 'var(--ct-surface)', foregroundColor: 'var(--ct-text)', borderColor: 'var(--ct-border)', headerBackgroundColor: 'var(--ct-background)', fontFamily: 'inherit', fontSize: 12, headerFontSize: 12, rowHeight: 26, headerHeight: 28, wrapperBorderRadius: 0, accentColor: 'var(--theme-color-primary)' })
 
 export default function GraphDataTable({ graph, resources, onSelect }: { graph: TraceGraph | null; resources: TraceNode[]; onSelect: (node: TraceNode) => void }) {
   const [tab, setTab] = useState<'resources' | 'relationships'>('resources')
