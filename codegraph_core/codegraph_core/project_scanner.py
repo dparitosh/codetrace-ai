@@ -18,7 +18,8 @@ from typing import Dict, List, Optional
 MSBUILD_EXTENSIONS = {'.csproj', '.vbproj', '.fsproj', '.vcxproj'}
 SOLUTION_EXTENSIONS = {'.sln'}
 MANIFEST_EXTENSIONS = MSBUILD_EXTENSIONS | SOLUTION_EXTENSIONS
-MANIFEST_NAMES = {'cmakelists.txt', 'compile_commands.json'}
+MANIFEST_NAMES = {'cmakelists.txt', 'compile_commands.json', 'package.json', 'tsconfig.json', 'jsconfig.json',
+                  'go.mod', 'cargo.toml', 'composer.json'}
 SDK_SOURCE_EXTENSIONS = {'.csproj': {'.cs'}, '.vbproj': {'.vb'}, '.fsproj': {'.fs', '.fsi'}}
 
 

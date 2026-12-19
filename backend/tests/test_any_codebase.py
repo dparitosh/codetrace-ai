@@ -310,3 +310,130 @@ def test_namespace_macros_specifier_macros_inline_namespaces_and_variadics():
     # Source line numbers are preserved by macro expansion.
     twice = next(n for n in graph['nodes'] if n['type'] == 'function' and n['label'] == 'twice')
     assert twice['properties']['start'] == 4
+
+
+# --- JS/TS, JVM, Go, Rust, Ruby, PHP ------------------------------------------
+
+def import_targets(graph, module):
+    return {e['properties']['name']: (e['target'], e['properties']['resolution'])
+            for e in edge(graph, 'imports', module)}
+
+
+def test_javascript_typescript_resolution_like_bundlers():
+    graph = analyze([
+        ('tsconfig.json', '{ // comment\n "compilerOptions": { "baseUrl": ".", "paths": { "@app/*": ["src/*"] }, }, }'),
+        ('package.json', '{"name": "web", "workspaces": ["packages/*"]}'),
+        ('packages/ui/package.json', '{"name": "@acme/ui", "main": "dist/index.js", "source": "src/index.ts"}'),
+        ('packages/ui/src/index.ts', 'export const Button = () => null;'),
+        ('packages/ui/src/theme.ts', 'export type Theme = { dark: boolean };'),
+        ('src/util/index.ts', 'export function util() {}'),
+        ('src/esm.ts', 'export class Esm {}'),
+        ('src/config.ts', 'export interface Config {}'),
+        ('src/app.tsx', '''import React from "react";
+import { util } from "./util";
+import { Esm } from "./esm.js";
+import type { Config } from "@app/config";
+import { Button } from "@acme/ui";
+import { Theme } from "@acme/ui/theme";
+import fs from "node:fs";
+import "./app.css";
+const lazy = () => import("./util/index");
+export default function App() { return null; }
+const handler = async (event) => event;'''),
+    ])
+    targets = import_targets(graph, 'module:src/app.tsx')
+    assert targets['./util'] == ('module:src/util/index.ts', 'relative')
+    assert targets['./esm.js'] == ('module:src/esm.ts', 'relative')
+    assert targets['@app/config'] == ('module:src/config.ts', 'tsconfig_paths')
+    assert targets['@acme/ui'] == ('module:packages/ui/src/index.ts', 'workspace_package')
+    assert targets['@acme/ui/theme'] == ('module:packages/ui/src/theme.ts', 'workspace_package')
+    assert targets['react'] == ('external:js:package:react', 'unresolved')
+    assert targets['node:fs'] == ('external:js:package:fs', 'unresolved')
+    assert targets['./app.css'][0] == 'asset:js:./app.css'
+    assert len([e for e in edge(graph, 'imports', 'module:src/app.tsx') if e['properties']['name'] == './util/index']) == 1
+    symbols = {n['label'] for n in graph['nodes'] if n['type'] == 'symbol' and n['properties']['path'] == 'src/app.tsx'}
+    assert {'App', 'lazy', 'handler'} <= symbols
+
+
+def test_jvm_types_packages_and_static_imports():
+    graph = analyze([
+        ('src/main/java/com/acme/model/Owner.java', 'package com.acme.model;\npublic class Owner { public static int MAX = 1; }'),
+        ('src/main/java/com/acme/model/Pet.java', 'package com.acme.model;\npublic class Pet {}'),
+        ('src/main/kotlin/com/acme/web/Api.kt', 'package com.acme.web\nimport com.acme.model.Owner\nimport com.acme.model.*\n'
+         'import com.acme.model.Owner.MAX\nimport org.springframework.web.bind.annotation.GetMapping\nfun handler(): Int = MAX\n'),
+        ('src/main/java/com/acme/web/Ctl.java', 'package com.acme.web;\nimport static com.acme.model.Owner.MAX;\n'
+         'public class Ctl {\n  public int get(int x) { return MAX; }\n}'),
+    ])
+    targets = import_targets(graph, 'module:src/main/kotlin/com/acme/web/Api.kt')
+    assert targets['com.acme.model.Owner'] == ('module:src/main/java/com/acme/model/Owner.java', 'type')
+    assert targets['com.acme.model'] == ('package:jvm:com.acme.model', 'package')
+    assert targets['com.acme.model.Owner.MAX'][0] == 'module:src/main/java/com/acme/model/Owner.java'
+    assert targets['org.springframework.web.bind.annotation.GetMapping'][0] == \
+        'external:jvm:package:org.springframework.web.bind.annotation'
+    assert edge(graph, 'part_of', 'module:src/main/java/com/acme/model/Pet.java', 'package:jvm:com.acme.model')
+    labels = {n['label'] for n in graph['nodes'] if n['type'] == 'symbol'}
+    assert {'handler', 'get', 'Ctl'} <= labels
+
+
+def test_go_modules_map_imports_to_package_directories():
+    graph = analyze([
+        ('go.mod', 'module github.com/acme/svc\n\ngo 1.22\n'),
+        ('internal/store/store.go', 'package store\ntype Store struct{}\nfunc (s *Store) Get() {}'),
+        ('internal/store/cache.go', 'package store\nfunc NewCache() {}'),
+        ('cmd/api/main.go', 'package main\n\nimport (\n\t"fmt"\n\tst "github.com/acme/svc/internal/store"\n'
+         '\t"github.com/gin-gonic/gin"\n)\n\nfunc main() {}'),
+    ])
+    targets = import_targets(graph, 'module:cmd/api/main.go')
+    assert targets['github.com/acme/svc/internal/store'] == ('package:go:internal/store', 'go_module')
+    assert targets['fmt'][0] == 'external:go:package:fmt'
+    assert targets['github.com/gin-gonic/gin'][0] == 'external:go:package:github.com/gin-gonic/gin'
+    assert len(edge(graph, 'part_of', target='package:go:internal/store')) == 2
+    assert {'Store', 'Get', 'NewCache', 'main'} <= {n['label'] for n in graph['nodes'] if n['type'] == 'symbol'}
+
+
+def test_rust_mod_crate_self_super_and_workspace_crates():
+    graph = analyze([
+        ('Cargo.toml', '[workspace]\nmembers = ["crates/*"]\n'),
+        ('crates/core/Cargo.toml', '[package]\nname = "acme-core"\nversion = "0.1.0"\n'),
+        ('crates/core/src/lib.rs', 'pub mod parser;\npub struct Config;'),
+        ('crates/core/src/parser/mod.rs', 'mod lexer;\nuse crate::Config;\nuse self::lexer::Token;\npub enum Kind { A }'),
+        ('crates/core/src/parser/lexer.rs', 'use super::Kind;\npub struct Token;'),
+        ('crates/cli/src/main.rs', 'use acme_core::parser::Kind;\nuse serde::Deserialize;\nfn main() {}'),
+    ])
+    lib = import_targets(graph, 'module:crates/core/src/lib.rs')
+    assert lib['parser'] == ('module:crates/core/src/parser/mod.rs', 'mod')
+    parser = import_targets(graph, 'module:crates/core/src/parser/mod.rs')
+    assert parser['lexer'][0] == 'module:crates/core/src/parser/lexer.rs'
+    assert parser['crate::Config'][0] == 'module:crates/core/src/lib.rs'
+    assert parser['self::lexer::Token'][0] == 'module:crates/core/src/parser/lexer.rs'
+    assert import_targets(graph, 'module:crates/core/src/parser/lexer.rs')['super::Kind'][0] == \
+        'module:crates/core/src/parser/mod.rs'
+    cli = import_targets(graph, 'module:crates/cli/src/main.rs')
+    assert cli['acme_core'] == ('module:crates/core/src/lib.rs', 'workspace_crate')
+    assert cli['serde'][0] == 'external:rust:package:serde'
+
+
+def test_ruby_and_php_resolution():
+    graph = analyze([
+        ('composer.json', '{"autoload": {"psr-4": {"App\\\\": "src/"}}}'),
+        ('src/Models/User.php', '<?php\nnamespace App\\Models;\nclass User {}'),
+        ('src/Http/Controller.php', '<?php\nnamespace App\\Http;\nuse App\\Models\\User;\nuse Illuminate\\Support\\Str;\n'
+         'require_once __DIR__ . "/helpers.php";\nclass Controller { public function index() {} }'),
+        ('src/Http/helpers.php', '<?php\nfunction helper() {}'),
+        ('lib/app/service.rb', 'require_relative "../util"\nrequire "json"\nclass Service\n  def call; end\nend'),
+        ('lib/util.rb', 'module Util; end'),
+    ])
+    php = import_targets(graph, 'module:src/Http/Controller.php')
+    assert php['App\\Models\\User'] == ('module:src/Models/User.php', 'psr4')
+    assert php['Illuminate\\Support\\Str'][0] == 'external:php:package:Illuminate'
+    assert php['/helpers.php'][0] == 'module:src/Http/helpers.php'
+    ruby = import_targets(graph, 'module:lib/app/service.rb')
+    assert ruby['../util'] == ('module:lib/util.rb', 'relative')
+    assert ruby['json'][0] == 'external:ruby:package:json'
+
+
+def test_import_inside_comments_and_strings_is_ignored_for_new_languages():
+    graph = analyze([('a.go', 'package a\n// import "fake"\nvar s = "import \\"x\\""\nimport "real"\n'),
+                     ('b.ts', '// import x from "fake"\nconst s = "require(\'nope\')";\nimport y from "real";')])
+    assert [e['properties']['name'] for e in edge(graph, 'imports', 'module:a.go')] == ['real']
+    assert [e['properties']['name'] for e in edge(graph, 'imports', 'module:b.ts')] == ['real']

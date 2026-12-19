@@ -8,7 +8,7 @@ import symtable
 import time
 import warnings
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 
@@ -96,11 +96,13 @@ class ScanConfig:
         return is_ipxact(content)
 
 
+GENERIC_NON_NAMES = {'if', 'for', 'while', 'switch', 'catch', 'return', 'new', 'else', 'super', 'this'}
+
 DEFAULT_EXTENSIONS = {
     ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".kt", ".go", ".rs",
     ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".rb", ".php", ".swift",
     ".cxx", ".c++", ".hh", ".hxx", ".ipp", ".inl", ".tpp", ".ixx",
-    ".scala", ".sh", ".sql", ".vue", ".svelte",
+    ".scala", ".sh", ".sql", ".vue", ".svelte", ".mjs", ".cjs", ".mts", ".cts", ".kts", ".groovy",
     ".sv", ".svh", ".v", ".vh",
 }
 
@@ -130,16 +132,23 @@ class CodeGraph:
     def _dispatch(self, path: Path, source: str, file_id: str) -> None:
         if self.config.is_manifest(path):
             from .project_scanner import scan_manifest
-            scan_manifest(self, path, source, file_id)
+            from .generic_scanner import CONFIG_NAMES, collect_config
+            if path.name.lower() in CONFIG_NAMES:
+                self.g.nodes[file_id].attrs.update(parse_status='manifest', classification='build_manifest')
+                collect_config(self, PurePosixPath(path.as_posix()), source)
+            else:
+                scan_manifest(self, path, source, file_id)
             return
         self._scanners.get(path.suffix.lower(), self._scan_generic_file)(path, source, file_id)
 
     def _resolve(self) -> None:
         from .project_scanner import resolve_projects
+        from .generic_scanner import resolve_generic
         from .native_scanner import resolve_native
         from .hdl_scanner import resolve_hdl
         self.__dict__.pop('_include_directories', None)
         resolve_projects(self)
+        resolve_generic(self)
         resolve_native(self)
         resolve_hdl(self)
         self.__dict__.pop('_include_directories', None)
@@ -153,7 +162,7 @@ class CodeGraph:
             self._native_pending.clear()
             for pending in self._hdl_pending.values():
                 pending.clear()
-            for transient in ('_project_pending', '_native_usings', '_include_directories', '_macro_table'):
+            for transient in ('_project_pending', '_native_usings', '_include_directories', '_macro_table', '_generic_pending'):
                 self.__dict__.pop(transient, None)
         start = time.time()
         files_scanned = 0
@@ -195,7 +204,7 @@ class CodeGraph:
             self._native_pending.clear()
             for pending in self._hdl_pending.values():
                 pending.clear()
-            for transient in ('_project_pending', '_native_usings', '_include_directories', '_macro_table'):
+            for transient in ('_project_pending', '_native_usings', '_include_directories', '_macro_table', '_generic_pending'):
                 self.__dict__.pop(transient, None)
         start = time.time()
         files_scanned = 0
@@ -452,21 +461,27 @@ class CodeGraph:
         module_id = self._module_id(p)
         self.g.upsert_node(module_id, "module", name=p.stem, path=p.as_posix(), language=p.suffix.lstrip("."))
         self.g.add_edge(file_id, module_id, "defines")
-        for pattern in (r"\b(?:import|include|require|from)\s+[\"']?([A-Za-z0-9_./@:-]+)",
-                        r"#include\s*[<\"]([^>\"]+)"):
-            for match in re.finditer(pattern, source):
-                if not code[match.start():match.start() + 1].strip():
-                    continue
+        from .generic_scanner import collect_imports, definition_patterns
+        if not collect_imports(self, p, source, code, module_id):
+            for pattern in (r"\b(?:import|include|require|from)\s+[\"']?([A-Za-z0-9_./@:-]+)",
+                            r"#include\s*[<\"]([^>\"]+)"):
+                for match in re.finditer(pattern, source):
+                    if not code[match.start():match.start() + 1].strip():
+                        continue
+                    name = match.group(1)
+                    self.g.add_edge(module_id, "module:" + name, "imports", name=name)
+        seen = set()
+        for definition in definition_patterns(p):
+            for match in definition.finditer(code):
                 name = match.group(1)
-                self.g.add_edge(module_id, "module:" + name, "imports", name=name)
-        definition = re.compile(r"\b(?:class|interface|struct|enum|function|func|def)\s+([A-Za-z_][A-Za-z0-9_]*)")
-        for match in definition.finditer(code):
-            name = match.group(1)
-            symbol_id = f"symbol:{p.as_posix()}::{name}"
-            self.g.upsert_node(symbol_id, "symbol", name=name, path=p.as_posix(),
-                               start=source.count("\n", 0, match.start()) + 1,
-                               language=p.suffix.lstrip("."))
-            self.g.add_edge(module_id, symbol_id, "defines")
+                if name in seen or name in GENERIC_NON_NAMES:
+                    continue
+                seen.add(name)
+                symbol_id = f"symbol:{p.as_posix()}::{name}"
+                self.g.upsert_node(symbol_id, "symbol", name=name, path=p.as_posix(),
+                                   start=source.count("\n", 0, match.start(1)) + 1,
+                                   language=p.suffix.lstrip("."))
+                self.g.add_edge(module_id, symbol_id, "defines")
 
     def _snippet_for(self, nid: str) -> Optional[Dict[str, Any]]:
         node = self.g.nodes.get(nid)
