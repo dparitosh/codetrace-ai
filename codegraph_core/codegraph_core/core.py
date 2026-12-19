@@ -62,9 +62,26 @@ class ScanConfig:
     include_tests: bool = True
     max_nodes: Optional[int] = None
     max_edges: Optional[int] = None
+    # Accept `.xml` files whose content declares an IP-XACT namespace even when
+    # `.xml` itself is not a configured extension (other XML is not analysed).
+    detect_ipxact: bool = True
 
     def allowed_extensions(self) -> Set[str]:
         return {'.' + value.lower().lstrip('.') for value in (self.extensions or DEFAULT_EXTENSIONS)}
+
+    def sniffs(self, name) -> bool:
+        """True when the file's content must be inspected before it is accepted."""
+        from .hdl_scanner import IPXACT_EXTENSION
+        return (self.detect_ipxact and Path(str(name)).suffix.lower() == IPXACT_EXTENSION
+                and IPXACT_EXTENSION not in self.allowed_extensions())
+
+    def accepts(self, name, content: Optional[str] = None) -> bool:
+        if Path(str(name)).suffix.lower() in self.allowed_extensions():
+            return True
+        if content is None or not self.sniffs(name):
+            return False
+        from .hdl_scanner import is_ipxact
+        return is_ipxact(content)
 
 
 DEFAULT_EXTENSIONS = {
@@ -72,6 +89,7 @@ DEFAULT_EXTENSIONS = {
     ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".rb", ".php", ".swift",
     ".cxx", ".c++", ".hh", ".hxx", ".ipp", ".inl", ".tpp", ".ixx",
     ".scala", ".sh", ".sql", ".vue", ".svelte",
+    ".sv", ".svh", ".v", ".vh",
 }
 
 
@@ -83,8 +101,12 @@ class CodeGraph:
         self.index: Dict[str, Set[str]] = {}
         self._scanners: Dict[str, Callable[[Path, str, str], None]] = {".py": self._scan_python_file}
         self._native_pending = []
+        self._hdl_pending = {'definitions': {}, 'references': [], 'vlnv': {}, 'ipxact': [], 'files': []}
         from .native_scanner import LANGUAGES
+        from .hdl_scanner import HDL_LANGUAGES, IPXACT_EXTENSION
         self.register_scanner(list(LANGUAGES), self._scan_native_file)
+        self.register_scanner(list(HDL_LANGUAGES), self._scan_hdl_file)
+        self.register_scanner(IPXACT_EXTENSION, self._scan_ipxact_file)
 
     def register_scanner(self, extensions, scanner: Callable[[Path, str, str], None]):
         """Register a parser/scanner for one or more extensions."""
@@ -99,6 +121,8 @@ class CodeGraph:
             self.g = InMemoryGraph(self.config.max_nodes, self.config.max_edges)
             self.index.clear()
             self._native_pending.clear()
+            for pending in self._hdl_pending.values():
+                pending.clear()
         start = time.time()
         files_scanned = 0
         for base in paths:
@@ -107,7 +131,7 @@ class CodeGraph:
             for path in candidates:
                 if any(part in excluded for part in path.parts):
                     continue
-                if path.suffix.lower() not in self.config.allowed_extensions():
+                if path.suffix.lower() not in self.config.allowed_extensions() and not self.config.sniffs(path):
                     continue
                 if not self.config.include_tests and ("test" in path.stem.lower() or "tests" in path.parts):
                     continue
@@ -117,6 +141,8 @@ class CodeGraph:
                     source = path.read_text(encoding="utf-8", errors="ignore")
                 except OSError:
                     continue
+                if not self.config.accepts(path, source):
+                    continue
                 file_id = "file:" + path.as_posix()
                 self.g.upsert_node(file_id, "file", path=path.as_posix(), extension=path.suffix.lower(),
                                    file_text_sha256=hashlib.sha256((source.removeprefix("\ufeff") if path.suffix.lower()==".py" else source).encode("utf-8")).hexdigest(),
@@ -124,7 +150,9 @@ class CodeGraph:
                 self._scanners.get(path.suffix.lower(), self._scan_generic_file)(path, source, file_id)
                 files_scanned += 1
         from .native_scanner import resolve_native
+        from .hdl_scanner import resolve_hdl
         resolve_native(self)
+        resolve_hdl(self)
         self.last_scan_time = time.time()
         return {"seconds": round(self.last_scan_time - start, 3), "files": files_scanned,
                 "nodes": len(self.g.nodes), "edges": sum(len(e) for e in self.g.edges.values())}
@@ -135,13 +163,15 @@ class CodeGraph:
             self.g = InMemoryGraph(self.config.max_nodes, self.config.max_edges)
             self.index.clear()
             self._native_pending.clear()
+            for pending in self._hdl_pending.values():
+                pending.clear()
         start = time.time()
         files_scanned = 0
         for source_file in sources:
             name = str(source_file.get("path", "untitled"))
             content = str(source_file.get("content", ""))
             extension = Path(name).suffix.lower()
-            if extension not in self.config.allowed_extensions():
+            if not self.config.accepts(name, content):
                 continue
             path = Path(name)
             if any(part in self.config.excludes for part in path.parts):
@@ -157,7 +187,9 @@ class CodeGraph:
             self._scanners.get(extension, self._scan_generic_file)(path, content, file_id)
             files_scanned += 1
         from .native_scanner import resolve_native
+        from .hdl_scanner import resolve_hdl
         resolve_native(self)
+        resolve_hdl(self)
         self.last_scan_time = time.time()
         return {"seconds": round(self.last_scan_time - start, 3), "files": files_scanned,
                 "nodes": len(self.g.nodes), "edges": sum(len(e) for e in self.g.edges.values())}
@@ -361,6 +393,17 @@ class CodeGraph:
     def _scan_native_file(self, p: Path, source: str, file_id: str):
         from .native_scanner import scan_native
         if not scan_native(self, p, source, file_id):
+            self._scan_generic_file(p, source, file_id)
+
+    def _scan_hdl_file(self, p: Path, source: str, file_id: str):
+        from .hdl_scanner import scan_hdl
+        scan_hdl(self, p, source, file_id)
+
+    def _scan_ipxact_file(self, p: Path, source: str, file_id: str):
+        from .hdl_scanner import is_ipxact, scan_ipxact
+        if is_ipxact(source):
+            scan_ipxact(self, p, source, file_id)
+        else:
             self._scan_generic_file(p, source, file_id)
 
     def _scan_generic_file(self, p: Path, source: str, file_id: str):

@@ -217,3 +217,37 @@ def test_cpp_name_hiding_stops_before_arity_filter_but_explicit_global_still_wor
     assert not calls['run']['properties']['resolved']
     assert calls['explicit_run']['properties']['resolved']
     assert next(n for n in graph['nodes'] if n['id'] == calls['explicit_run']['target'])['properties']['qualified_name'] == 'read'
+
+
+IPXACT_COMPONENT = '''<?xml version="1.0"?>
+<ipxact:component xmlns:ipxact="http://www.accellera.org/XMLSchema/IPXACT/1685-2022">
+  <ipxact:vendor>demo</ipxact:vendor><ipxact:library>serial</ipxact:library>
+  <ipxact:name>uart</ipxact:name><ipxact:version>2.0</ipxact:version>
+  <ipxact:model><ipxact:instantiations><ipxact:componentInstantiation><ipxact:name>rtl</ipxact:name>
+    <ipxact:moduleName>uart_tx</ipxact:moduleName></ipxact:componentInstantiation></ipxact:instantiations></ipxact:model>
+</ipxact:component>'''
+
+
+def test_hardware_sources_flow_through_folder_analysis_and_configuration(tmp_path):
+    from api.graph_routes import source_configuration
+    (tmp_path / 'rtl').mkdir()
+    (tmp_path / 'rtl' / 'uart.sv').write_text('module uart_tx(input clk, output tx); endmodule\n'
+                                              'module top; logic clk, tx; uart_tx u0(.clk(clk), .tx(tx)); endmodule\n')
+    (tmp_path / 'uart.component.xml').write_text(IPXACT_COMPONENT)
+    (tmp_path / 'pom.xml').write_text('<project/>')
+    graph = build_graph_from_directory(tmp_path, 'test')
+    assert graph['metadata']['skipped']['unsupported'] == 1
+    uart = next(n for n in graph['nodes'] if n['type'] == 'hardware_module' and n['label'] == 'uart_tx')
+    instance = next(n for n in graph['nodes'] if n['type'] == 'hardware_instance' and n['label'] == 'u0')
+    assert linked(graph, instance['id'], uart['id'], 'instance_of')
+    assert linked(graph, 'ipxact:demo:serial:uart:2.0', uart['id'], 'implemented_by')
+    configuration = source_configuration()
+    assert '.sv' in configuration['extensions'] and '.xml' not in configuration['extensions']
+    assert configuration['content_detected_extensions']['.xml']['format'] == 'IP-XACT'
+
+
+def test_strict_profile_accepts_detected_ipxact_but_not_other_xml():
+    request = LocalGraphRequest(files=[{'path': 'ip.xml', 'content': IPXACT_COMPONENT}], profile='strict')
+    assert any(n['type'] == 'hardware_module' for n in build_graph_from_files(request)['nodes'])
+    with pytest.raises(Exception, match='Strict profile'):
+        build_graph_from_files(LocalGraphRequest(files=[{'path': 'pom.xml', 'content': '<project/>'}], profile='strict'))

@@ -53,7 +53,8 @@ def representation_etag(body, revision):
 def publication_type(kind):
     return TYPE_URIS.get(kind, AM + 'Resource' if kind in {
         'repository', 'package', 'file', 'module', 'class', 'function', 'method',
-        'variable', 'symbol', 'external_symbol'} else CT + kind)
+        'variable', 'symbol', 'external_symbol', 'hardware_module', 'hardware_interface', 'hardware_port',
+        'hardware_instance'} else CT + kind)
 
 
 def graph_from_body(body):

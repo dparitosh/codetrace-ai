@@ -38,7 +38,11 @@ def source_scan_config(extensions=None):
 @graph_router.get('/configuration', summary='Public source selection and display settings')
 def source_configuration():
     config = source_scan_config()
+    from codegraph_core.hdl_scanner import IPXACT_PATTERN, IPXACT_SNIFF_BYTES
+    detected = {'.xml': {'pattern': IPXACT_PATTERN, 'sniff_bytes': IPXACT_SNIFF_BYTES, 'format': 'IP-XACT'}} \
+        if config.sniffs('detected.xml') else {}
     return {'extensions': sorted(config.allowed_extensions()), 'excludes': sorted(config.excludes),
+            'content_detected_extensions': detected,
             'max_files': settings.MAX_LOCAL_FILES, 'max_payload_bytes': settings.MAX_LOCAL_PAYLOAD_BYTES,
             'max_file_bytes': config.max_file_size, 'graph_preview_nodes': settings.GRAPH_PREVIEW_NODES,
             'graph_preview_edges': settings.GRAPH_PREVIEW_EDGES,
@@ -127,7 +131,7 @@ def build_graph_from_files(request: LocalGraphRequest) -> Dict[str, Any]:
     from graph.codegraph_integration import CodeGraph
     scan_config = source_scan_config(request.extensions)
     if request.profile == "strict":
-        unsupported = [file.path for file in request.files if Path(file.path).suffix.lower() not in scan_config.allowed_extensions()]
+        unsupported = [file.path for file in request.files if not scan_config.accepts(file.path, file.content)]
         if unsupported:
             raise HTTPException(status_code=422, detail="Strict profile only accepts configured source extensions: " + ", ".join(unsupported[:5]))
     graph = CodeGraph(scan_config)
@@ -177,11 +181,23 @@ def build_graph_from_directory(directory: Path, source: str, project_url: Option
                 skipped['symlinks'] += 1
                 continue
             if path.suffix.lower() not in config.allowed_extensions():
-                skipped['unsupported'] += 1
-                extension = path.suffix.lower() or '(no extension)'
-                # Counts only: never open or retain excluded configuration contents.
-                unsupported_extensions[extension] = unsupported_extensions.get(extension, 0) + 1
-                continue
+                def _count_unsupported():
+                    skipped['unsupported'] += 1
+                    extension = path.suffix.lower() or '(no extension)'
+                    # Counts only: never open or retain excluded configuration contents.
+                    unsupported_extensions[extension] = unsupported_extensions.get(extension, 0) + 1
+                if not config.sniffs(path):
+                    _count_unsupported()
+                    continue
+                from codegraph_core.hdl_scanner import IPXACT_SNIFF_BYTES, is_ipxact
+                try:
+                    with path.open('rb') as stream:
+                        head = stream.read(IPXACT_SNIFF_BYTES).decode('utf-8', errors='ignore')
+                except OSError as exc:
+                    raise HTTPException(422, 'Source folder contains an unreadable source file') from exc
+                if not is_ipxact(head):
+                    _count_unsupported()
+                    continue
             try:
                 if path.stat().st_size > config.max_file_size:
                     raise HTTPException(status_code=413, detail="Repository contains an oversized source file")

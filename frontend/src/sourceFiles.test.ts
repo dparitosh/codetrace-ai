@@ -8,7 +8,8 @@ const config: SourceConfiguration = {
 }
 function file(path: string, content = '', size = new TextEncoder().encode(content).length) {
   return { name: path.split('/').pop(), webkitRelativePath: path, size, lastModified: 1,
-    arrayBuffer: vi.fn(async () => new TextEncoder().encode(content).buffer) } as unknown as File
+    arrayBuffer: vi.fn(async () => new TextEncoder().encode(content).buffer),
+    slice: vi.fn((start: number, end: number) => ({ text: async () => content.slice(start, end) })) } as unknown as File
 }
 
 describe('folder source selection', () => {
@@ -38,5 +39,14 @@ describe('folder source selection', () => {
   })
   it('handles Windows paths and case-insensitive extensions', async () => {
     expect(await readSourceFiles([file('src\\a.PY', 'pass')], vi.fn(), config)).toHaveLength(1)
+  })
+  it('selects XML only when its header declares IP-XACT', async () => {
+    const detected = { ...config, max_payload_bytes: 5000, max_file_bytes: 5000,
+      content_detected_extensions: { '.xml': { pattern: 'accellera\\.org/XMLSchema/IPXACT', sniff_bytes: 64, format: 'IP-XACT' } } }
+    const ipxact = file('ip/uart.xml', '<c xmlns="http://www.accellera.org/XMLSchema/IPXACT/1685-2022"/>')
+    const other = file('pom.xml', '<project/>')
+    const result = await readSourceFiles([ipxact, other], vi.fn(), detected)
+    expect(result.map(item => item.path)).toEqual(['ip/uart.xml'])
+    expect(other.arrayBuffer).not.toHaveBeenCalled()
   })
 })

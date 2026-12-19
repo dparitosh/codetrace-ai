@@ -11,6 +11,7 @@ export interface SourceConfiguration {
   graph_preview_nodes: number
   graph_preview_edges: number
   max_trace_manifest_bytes: number
+  content_detected_extensions?: Record<string, { pattern: string; sniff_bytes: number; format: string }>
 }
 
 export async function loadSourceConfiguration(): Promise<SourceConfiguration> {
@@ -23,12 +24,21 @@ export async function readSourceFiles(
   config?: SourceConfiguration,
 ) {
   const settings = config || await loadSourceConfiguration()
-  const selected = files.filter(file => {
+  const detected = settings.content_detected_extensions || {}
+  const selected: File[] = []
+  for (const file of files) {
     const parts = (file.webkitRelativePath || file.name).replace(/\\/g, '/').split('/')
     const name = parts[parts.length - 1]
     const extension = name.includes('.') ? name.slice(name.lastIndexOf('.')).toLowerCase() : ''
-    return !parts.some(part => settings.excludes.includes(part)) && settings.extensions.includes(extension)
-  })
+    if (parts.some(part => settings.excludes.includes(part))) continue
+    if (settings.extensions.includes(extension)) selected.push(file)
+    else if (detected[extension]) {
+      // Content-detected formats (IP-XACT XML) are selected only when their header matches.
+      const rule = detected[extension]
+      const head = await file.slice(0, rule.sniff_bytes).text()
+      if (new RegExp(rule.pattern, 'i').test(head)) selected.push(file)
+    }
+  }
   const skipped = files.length - selected.length
   onNotice(skipped ? `Skipped ${skipped} excluded or unsupported file(s); selected ${selected.length} source file(s).` : '')
   if (!selected.length) throw new Error('No supported source files were selected.')
