@@ -24,7 +24,8 @@ from services.oslc_store import OSLCStore, OSLC, AM, QM, TRS, LINK_PREDICATES, g
 
 oslc_router = APIRouter(tags=['OSLC Server'])
 collaboration_router = APIRouter(tags=['OSLC Collaboration'])
-KINDS = sorted(set(TYPE_URIS) | {'repository', 'package', 'file', 'module', 'class', 'function', 'method', 'variable', 'symbol', 'external_symbol', 'external_resource', 'build', 'feature', 'variant', 'product', 'sbom_component'})
+KINDS = sorted(set(TYPE_URIS) | {'repository', 'package', 'file', 'module', 'class', 'function', 'method', 'variable', 'symbol', 'external_symbol', 'external_resource', 'build', 'feature', 'variant', 'product', 'sbom_component',
+                                'hardware_module', 'hardware_interface', 'hardware_port', 'hardware_instance'})
 
 
 @lru_cache(maxsize=1)
