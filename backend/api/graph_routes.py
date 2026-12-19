@@ -173,10 +173,20 @@ def build_graph_from_directory(directory: Path, source: str, project_url: Option
     files = []
     total = 0
     skipped = {'unsupported': 0, 'non_utf8': 0, 'symlinks': 0, 'excluded_directories': 0,
-               'gitignored': 0, 'oversized': 0, 'generated': 0}
+               'gitignored': 0, 'oversized': 0, 'generated': 0, 'unreadable': 0}
     unsupported_extensions = {}
     skipped_examples: Dict[str, List[str]] = {}
     ignores = IgnoreStack()
+    if settings.SOURCE_RESPECT_GITIGNORE:
+        # Git also honours the repository-local .git/info/exclude (often used for
+        # machine-specific folders such as bundled runtimes). It has lower
+        # precedence than .gitignore files, so it is added as the first layer.
+        exclude_file = directory / '.git' / 'info' / 'exclude'
+        try:
+            if exclude_file.is_file() and not exclude_file.is_symlink() and exclude_file.stat().st_size <= 1_000_000:
+                ignores.add('', IgnoreRules.from_text(exclude_file.read_text(encoding='utf-8', errors='ignore')))
+        except OSError:
+            pass
 
     def note(reason: str, relative: str) -> None:
         skipped[reason] += 1
@@ -184,8 +194,18 @@ def build_graph_from_directory(directory: Path, source: str, project_url: Option
         if len(examples) < 10:
             examples.append(relative)
 
-    def unreadable_directory(error):
-        raise HTTPException(422, 'Source folder contains an unreadable directory') from error
+    def unreadable_directory(error: OSError) -> None:
+        # A locked sub-folder (another account's cache, a running database's data
+        # directory) must not fail the whole scan: skip it and report it. Only an
+        # unreadable root means there is nothing to analyse.
+        failed = Path(error.filename) if error.filename else directory
+        try:
+            relative = failed.relative_to(directory).as_posix()
+        except ValueError:
+            relative = ''
+        if relative in ('', '.'):
+            raise HTTPException(422, 'Source folder is not readable') from error
+        note('unreadable', relative + '/')
     for current, directories, names in os.walk(directory, followlinks=False, onerror=unreadable_directory):
         current_path = Path(current)
         relative_dir = current_path.relative_to(directory).as_posix()
@@ -233,8 +253,9 @@ def build_graph_from_directory(directory: Path, source: str, project_url: Option
                     continue
                 with path.open('rb') as stream:
                     data = stream.read(config.max_file_size + 1)
-            except OSError as exc:
-                raise HTTPException(422, 'Source folder contains an unreadable source file') from exc
+            except OSError:
+                note('unreadable', relative)
+                continue
             if len(data) > config.max_file_size:
                 note('oversized', relative)
                 continue

@@ -81,6 +81,58 @@ def test_folder_scan_skips_and_reports_instead_of_failing(tmp_path, monkeypatch)
     assert graph['metadata']['skipped_examples']['oversized'] == ['src/huge.py']
 
 
+def test_unreadable_folders_and_files_are_skipped_and_reported(tmp_path, monkeypatch):
+    import errno
+    import os
+    from pathlib import Path
+    from api import graph_routes
+    write(tmp_path, {'src/app.py': 'def run():\n    return 1\n', 'src/locked.py': 'x = 1\n'})
+    locked_dir = tmp_path / 'data' / 'pg-runtime'
+    real_walk, real_open = os.walk, Path.open
+
+    def walk(top, **kwargs):
+        kwargs['onerror'](PermissionError(errno.EACCES, 'Access is denied', str(locked_dir)))
+        yield from real_walk(top, **{k: v for k, v in kwargs.items() if k != 'onerror'})
+
+    def open_(self, *args, **kwargs):
+        if self.name == 'locked.py':
+            raise PermissionError(errno.EACCES, 'Access is denied', str(self))
+        return real_open(self, *args, **kwargs)
+    monkeypatch.setattr(graph_routes.os, 'walk', walk)
+    monkeypatch.setattr(Path, 'open', open_)
+    graph = build_graph_from_directory(tmp_path, 'managed_repository')
+    assert [n['properties']['path'] for n in graph['nodes'] if n['type'] == 'file'] == ['src/app.py']
+    assert graph['metadata']['skipped']['unreadable'] == 2
+    assert graph['metadata']['skipped_examples']['unreadable'] == ['data/pg-runtime/', 'src/locked.py']
+
+
+def test_git_info_exclude_is_respected_with_gitignore_precedence(tmp_path):
+    write(tmp_path, {
+        '.git/info/exclude': '# local only\n/data/runtime/\nkeep_*.py\n',
+        '.gitignore': '!keep_me.py\n',
+        'src/app.py': 'def run():\n    return 1\n',
+        'data/runtime/pgadmin.py': 'x = 1\n',
+        'keep_me.py': 'x = 1\n',
+        'keep_out.py': 'x = 1\n',
+    })
+    graph = build_graph_from_directory(tmp_path, 'managed_repository')
+    assert sorted(n['properties']['path'] for n in graph['nodes'] if n['type'] == 'file') == ['keep_me.py', 'src/app.py']
+
+
+def test_unreadable_root_still_fails(tmp_path, monkeypatch):
+    import errno
+    from fastapi import HTTPException
+    from api import graph_routes
+
+    def walk(top, **kwargs):
+        kwargs['onerror'](PermissionError(errno.EACCES, 'Access is denied', str(top)))
+        return iter(())
+    monkeypatch.setattr(graph_routes.os, 'walk', walk)
+    with pytest.raises(HTTPException) as caught:
+        build_graph_from_directory(tmp_path, 'managed_repository')
+    assert caught.value.status_code == 422
+
+
 def test_gitignore_and_generated_filters_can_be_disabled(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, 'SOURCE_RESPECT_GITIGNORE', False)
     monkeypatch.setattr(settings, 'SOURCE_SKIP_GENERATED', False)
