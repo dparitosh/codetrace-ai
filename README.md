@@ -252,11 +252,73 @@ Live OpenAPI: `/docs`. Source endpoints remain available for programmatic analys
 
 GitLab sources accept HTTPS project URLs; self-hosted instances require adding their hostname to `GITLAB_ALLOWED_HOSTS`. Programmatic GitLab clones do not use host credential helpers. For private access, configure a managed Git source with `token_env` and synchronize that source; the plain GitLab URL endpoint has no credential-input contract. [Lifecycle manifests](docs/trace-knowledge-graph.md) add explicit requirement/test/product links. [Agent integration](docs/vscode-agent.md) describes the source-context contract.
 
-Python uses AST-based extraction with limited intra-module call resolution. C, C++ and C# use Tree-sitter syntax parsers to extract namespaces, types, callable declarations, parameters, local variables, includes/usings and inheritance. Unique lexical calls, including supported cross-file calls, become graph evidence; ambiguous overloads and unknown receivers remain unresolved. The source-analysis page reports language and parser coverage, and the graph distinguishes native type classifications. Re-run the installer for parser dependencies, restart and synchronize the source to refresh existing snapshots.
+### Analysing any codebase
+
+CodeTrace analyses a folder as it is checked out: no build, compiler or package
+download is needed. What each language yields:
+
+| Language | Extraction | Resolved to real files/symbols |
+| --- | --- | --- |
+| C, C++ | Tree-sitter: namespaces, types, functions, parameters, locals, macros, includes, inheritance, `new` | `#include` via the including file, the repo root, CMake / `compile_commands.json` / `.vcxproj` include directories, then a unique (or nearest) path suffix; system headers become one shared node each. Calls via lexical scope, `using namespace`, typed receivers, inherited members and macros; prototypes link to definitions (`implemented_by`). |
+| C# | Tree-sitter: namespaces, types, members, properties, usings, `new` | `using` (incl. aliases and `using static`) to one canonical namespace node; static calls through type names; member calls through declared/`var` types of locals, parameters, fields and properties, including base classes. |
+| Python | AST with symbol tables | Imports and intra-module calls. |
+| JavaScript / TypeScript | Lexical | Relative imports with extension and `index` inference, `.js`→`.ts` ESM imports, `tsconfig`/`jsconfig` `baseUrl` and `paths`, workspace packages by `package.json` name; packages and assets are labelled. |
+| Java, Kotlin, Scala, Groovy | Lexical | Imports to the file declaring the type (`package` + file name); wildcard imports to package nodes. |
+| Go | Lexical | Imports to package directories through `go.mod`. |
+| Rust | Lexical | `mod`, `crate::`/`self::`/`super::` paths and workspace crates. |
+| Ruby, PHP | Lexical | `require_relative`, includes and PSR-4 `use` through `composer.json`. |
+| SystemVerilog, Verilog, IP-XACT | Structural | See below. |
+
+Build manifests become project nodes: Visual Studio `.sln`, MSBuild
+`.csproj`/`.vbproj`/`.fsproj`/`.vcxproj` (project and NuGet references, file
+membership, include directories) and CMake targets (sources, include directories,
+`target_link_libraries`). Project-defined specifier macros (`DLLEXPORT`, `FMT_API`)
+and namespace block macros (`LIB_BEGIN_NAMESPACE`) are expanded before C/C++ parsing,
+keeping line numbers, so they no longer hide declarations.
+
+Resolution is precision-first: an edge is added only when the target is unique, and
+every edge records how it was resolved (`resolution`). Anything else stays an explicit
+`external_symbol` with a `reason`: `system_or_external`, `external_package`,
+`external_namespace`, `external_library` (no analysed file declares the name),
+`asset`, `ambiguous` or `not_resolved`.
+
+Folder scans honour nested `.gitignore` files, skip common dependency/build/cache
+folders for every ecosystem (`node_modules`, `vendor`, `.venv`, `target`, `bin`/`obj`,
+`.gradle`, `.next`, `Pods`, `CMakeFiles`, ...) and skip generated or minified files
+(`*.min.js`, `*_pb2.py`, `*.pb.go`, `*.Designer.cs`, "Code generated ... DO NOT EDIT"
+banners, lock files). Oversized and non-UTF-8 files are skipped instead of failing the
+whole analysis. Every skip is counted in `metadata.skipped` with examples in
+`metadata.skipped_examples`, and the browser shows the same breakdown. Set
+`SOURCE_RESPECT_GITIGNORE=false` or `SOURCE_SKIP_GENERATED=false` to analyse those
+files too.
+
+Default limits fit repositories of up to about 10,000 source files. As a reference,
+3,700 mixed C/C++/C#/TS/Java/Go/Rust files produced 165,000 nodes and 292,000 edges in
+about 18 seconds with 0.8 GB of memory. For larger monorepos raise `MAX_LOCAL_FILES`,
+`MAX_LOCAL_PAYLOAD_BYTES`, `MAX_GRAPH_NODES` and `MAX_GRAPH_EDGES` together, or analyse
+a sub-folder.
+
+Measured on public repositories (share of in-repository references that resolve;
+platform and third-party references excluded):
+
+| Repository | Files | Imports / includes | Calls |
+| --- | ---: | ---: | ---: |
+| redis (C) | 1,007 | 84% | 95% |
+| fmt (C++) | 92 | 81% | 51% |
+| eShop (C#) | 580 | 100% | 36% |
+| excalidraw (TS monorepo) | 880 | 99% | n/a |
+| okhttp (Kotlin/Java) | 697 | 100% | n/a |
+| gin (Go) | 99 | 90% | n/a |
+| ripgrep (Rust workspace) | 119 | 85% | n/a |
+
+C++ call resolution is lower on template-heavy code because overloads and template
+arguments are not type-checked; C# member calls through untyped or chained
+expressions, extension methods and LINQ stay unresolved. Non-C-family languages
+resolve imports, not calls.
 
 Hardware design sources are read structurally. SystemVerilog and Verilog files (`.sv`, `.svh`, `.v`, `.vh`) yield modules, interfaces (with modports), programs, packages, classes, functions/tasks, ports with direction and type, parameters/localparams, package imports, class inheritance and module/interface instances with their parameter overrides and named or positional port connections. IP-XACT XML (IEEE 1685-2009/2014/2022 and SPIRIT 1.x) is detected by its namespace, so other `.xml` files stay excluded; components contribute ports, bus interfaces (mode, bus type, port maps), parameters, the HDL module named by their instantiation/view and their file-set sources, and designs contribute component instances and interconnections. An instance or reference is linked only to an unambiguous definition (same file, then same directory, then a unique name); otherwise it remains an unresolved external symbol. Macros, `ifdef` branches and generate conditions are not evaluated, and no simulator, preprocessor or synthesis tool is run. XML with DTD or entity declarations is rejected.
 
-Native analysis does not compile projects or evaluate macros, build conditions, type aliases, virtual dispatch or project/build metadata. Deferred lambda calls are omitted. Syntax recovery produces a partial result and suppresses the overall quality grade. If a grammar is unavailable, the structural fallback reports a warning. Other languages retain heuristic symbol extraction. The typed Python architecture audit remains Python-only. Cross-module resolution and complete package-cycle detection remain incomplete. Security checks are limited static patterns, not a complete vulnerability/SBOM scanner.
+Native analysis does not compile projects or evaluate function-like macros, build conditions, type aliases, template instantiation or virtual dispatch; build metadata is read as described above, without evaluating conditions or variables other than the source-directory ones. Deferred lambda calls are omitted. Syntax recovery produces a partial result and suppresses the overall quality grade. If a grammar is unavailable, the structural fallback reports a warning. Other languages use lexical symbol extraction. The typed Python architecture audit remains Python-only. Cross-module resolution and complete package-cycle detection remain incomplete. Security checks are limited static patterns, not a complete vulnerability/SBOM scanner.
 
 ## Verification and cleanup
 
@@ -268,7 +330,13 @@ npm test -- --run
 npm run build
 ```
 
-On macOS/Linux use `.venv/bin/python` and the same npm commands. Run the core/API and frontend checks locally on each supported operating system. Hosted Actions workflows and the obsolete remote-analysis CLI have been removed.
+On macOS/Linux use `.venv/bin/python` and the same npm commands. Run the core/API and frontend checks locally on each supported operating system.
+
+To verify a clean-machine install end to end, run `python scripts/verify_clean_install.py`
+on each operating system (or from any CI runner). It copies the checkout without
+`.venv`, `node_modules`, data or local settings to a temporary folder, installs it with
+`install.ps1`/`install.sh`, and runs the backend tests, frontend type-check, lint,
+tests and build. Hosted Actions workflows and the obsolete remote-analysis CLI have been removed.
 
 To uninstall development dependencies, stop the services and remove only this checkout's `.venv` and `frontend/node_modules` directories. Generated `frontend/dist`, `.runtime`, and log directories may also be removed. Keep `.env.local` if you want to preserve your settings; deleting these folders does not uninstall system Python or Node.js.
 

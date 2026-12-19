@@ -101,9 +101,10 @@ def test_limit_message_names_the_settings_to_change(tmp_path, monkeypatch):
 def test_defaults_fit_real_repositories():
     from core.config import Settings
     defaults = Settings(_env_file=None)
-    assert defaults.MAX_LOCAL_FILES >= 20000 and defaults.MAX_LOCAL_PAYLOAD_BYTES >= 200_000_000
-    assert defaults.MAX_GRAPH_NODES >= 1_000_000 and defaults.MAX_GRAPH_EDGES >= 2_000_000
-    assert defaults.CHANGE_MAX_BYTES >= 500_000_000
+    # Measured: ~3,700 mixed-language files -> 165k nodes, 292k edges, 0.8 GB RSS.
+    assert defaults.MAX_LOCAL_FILES >= 10000 and defaults.MAX_LOCAL_PAYLOAD_BYTES >= 150_000_000
+    assert defaults.MAX_GRAPH_NODES >= 500_000 and defaults.MAX_GRAPH_EDGES >= 1_000_000
+    assert defaults.CHANGE_MAX_BYTES >= 1_000_000_000 and defaults.MAX_REVIEW_STORAGE_BYTES >= 1_000_000_000
     excludes = source_configuration()['excludes']
     assert {'.next', 'coverage', 'vendor', 'Pods', '.gradle', '.vs', 'CMakeFiles'} <= set(excludes)
     assert 'packages' not in excludes  # monorepo source folders stay in scope

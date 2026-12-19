@@ -152,23 +152,43 @@ class MacroTable:
             if len(shaped) == 1 and all(body == shaped[0] or not body for body in bodies):
                 blocks[name] = shaped[0]
         self.blocks = dict(sorted(blocks.items())[:2000])
-        self._specifier = re.compile(r'\b(?:' + '|'.join(map(re.escape, self.specifiers)) + r')\b') if self.specifiers else None
-        self._block = re.compile(r'^([ \t]*)(' + '|'.join(map(re.escape, self.blocks)) + r')[ \t]*;?[ \t]*$', re.M) if self.blocks else None
+        self._names = set(self.specifiers) | set(self.blocks)
+        self._cache = {}
 
     def __bool__(self):
-        return bool(self._specifier or self._block)
+        return bool(self._names)
+
+    def _patterns(self, names):
+        key = frozenset(names)
+        if key not in self._cache:
+            specifiers = sorted(name for name in names if name not in self.blocks)
+            blocks = sorted(name for name in names if name in self.blocks)
+            self._cache[key] = (
+                re.compile(r'\b(?:' + '|'.join(map(re.escape, specifiers)) + r')\b') if specifiers else None,
+                re.compile(r'^([ \t]*)(' + '|'.join(map(re.escape, blocks)) + r')[ \t]*;?[ \t]*$') if blocks else None)
+            if len(self._cache) > 4096:
+                self._cache.clear()
+        return self._cache[key]
 
     def apply(self, source):
+        # Only macros that occur in this file are compiled into its patterns.
+        present = self._names.intersection(IDENTIFIER.findall(source))
+        if not present:
+            return source
+        specifier, block = self._patterns(present)
         lines = source.split('\n')
         for index, line in enumerate(lines):
             if line.lstrip().startswith('#'):
                 continue
-            if self._block is not None:
-                line = self._block.sub(lambda m: m.group(1) + self.blocks[m.group(2)], line)
-            if self._specifier is not None:
-                line = self._specifier.sub(lambda m: ' ' * len(m.group(0)), line)
+            if block is not None and block.match(line):
+                line = block.sub(lambda m: m.group(1) + self.blocks[m.group(2)], line)
+            if specifier is not None and specifier.search(line):
+                line = specifier.sub(lambda m: ' ' * len(m.group(0)), line)
             lines[index] = line
         return '\n'.join(lines)
+
+
+IDENTIFIER = re.compile(r'\b[A-Za-z_]\w*\b')
 
 
 def family(language):
