@@ -37,6 +37,10 @@ const classes: Record<string, Omit<NodeClassification, 'key'>> = {
   feature: { label: 'Feature', color: '#a21caf', glyph: 'FT' },
   variant: { label: 'Variant', color: '#86198f', glyph: 'V' },
   external_resource: { label: 'External resource', color: '#475569', glyph: 'EX' },
+  hardware_module: { label: 'Hardware module', color: '#1e40af', glyph: 'HW' },
+  hardware_interface: { label: 'Hardware interface', color: '#6b21a8', glyph: 'HI' },
+  hardware_port: { label: 'Hardware port', color: '#0f766e', glyph: 'p' },
+  hardware_instance: { label: 'Hardware instance', color: '#9a3412', glyph: 'In' },
 }
 
 export function classifyNode(node: TraceNode): NodeClassification {
