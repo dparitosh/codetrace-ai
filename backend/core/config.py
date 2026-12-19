@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     SESSION_DB_PATH: Path = PROJECT_ROOT / 'data/reviews.sqlite3'
     CHANGE_DB_PATH: Path = PROJECT_ROOT / 'data/changes.sqlite3'
     CHANGE_MAX_CASES: int = Field(default=128, ge=1)
-    CHANGE_MAX_BYTES: int = Field(default=50000000, ge=10000)
+    CHANGE_MAX_BYTES: int = Field(default=500000000, ge=10000)
     MAX_REVIEWS_PER_SESSION: int = Field(default=DEFAULTS['MAX_REVIEWS_PER_SESSION'], ge=1)
     MAX_REVIEW_STORAGE_BYTES: int = Field(default=DEFAULTS['MAX_REVIEW_STORAGE_BYTES'], ge=1)
     MAX_CONCURRENT_ANALYSES: int = Field(default=DEFAULTS['MAX_CONCURRENT_ANALYSES'], ge=1)
@@ -63,13 +63,15 @@ class Settings(BaseSettings):
     STARTUP_TIMEOUT_SECONDS: int = Field(default=DEFAULTS['STARTUP_TIMEOUT_SECONDS'], ge=1)
     SOURCE_EXTENSIONS: Optional[List[str]] = None
     SOURCE_EXCLUDES: Optional[List[str]] = None
+    SOURCE_RESPECT_GITIGNORE: bool = True
+    SOURCE_SKIP_GENERATED: bool = True
     UPLOAD_DIR: Path = PROJECT_ROOT / 'data/uploads'
     TEMP_DIR: Path = PROJECT_ROOT / 'temp'
     LOG_DIR: Path = PROJECT_ROOT / 'logs'
     OPTIMIZATION_UNITS: List[ProductUnit] = Field(default_factory=list, max_length=32)
     OPTIMIZATION_MAX_EXPORT_BYTES: int = Field(default=20000000, ge=10000, le=100000000)
     OPTIMIZATION_PRODUCT_CONTEXT: ProductContext = Field(default_factory=ProductContext)
-    OPTIMIZATION_MAX_FILES: int = Field(default=5000, ge=1, le=20000)
+    OPTIMIZATION_MAX_FILES: int = Field(default=20000, ge=1, le=20000)
     OPTIMIZATION_MAX_CANDIDATES: int = Field(default=500, ge=1, le=2000)
     SOURCE_FOLDER: Path = PROJECT_ROOT
     MANAGED_REPOSITORIES: Optional[List[ManagedRepository]] = None

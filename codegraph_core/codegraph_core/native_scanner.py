@@ -46,6 +46,65 @@ def identifier(node):
     return ''
 
 
+# C++-only syntax: the C grammar can recover such headers without reporting an
+# error (e.g. ``namespace x {`` parses as a declaration), losing the scope.
+CPP_HEADER_MARKERS = re.compile(r'^\s*(?:namespace\b|template\s*<|class\s+\w+[^;]*\{|using\s|extern\s+"C\+\+")|::|\b(?:public|private|protected)\s*:', re.M)
+
+
+RECEIVER_NAMES = {'identifier', 'qualified_name', 'member_access_expression', 'generic_name'}
+
+
+def generic_free(value):
+    """Drop generic/template arguments: ``List<int>`` -> ``List``."""
+    out, depth = [], 0
+    for char in value or '':
+        if char == '<':
+            depth += 1
+        elif char == '>':
+            depth = max(0, depth - 1)
+        elif not depth:
+            out.append(char)
+    return ''.join(out).strip()
+
+
+def parse_using(raw, language):
+    """Parse C# ``using`` directives and C++ ``using`` declarations."""
+    value = ' '.join(raw.replace(';', ' ').split())
+    if value.startswith('global '):
+        value = value[len('global '):]
+    if not value.startswith('using '):
+        return None
+    value = value[len('using '):].strip()
+    if value.startswith('(') or value.startswith('var ') or '(' in value:
+        return None  # C# using statements/declarations for disposables.
+    result = {'alias': None, 'static': False, 'namespace': False, 'name': ''}
+    if language == 'csharp':
+        if value.startswith('static '):
+            result['static'] = True
+            value = value[len('static '):].strip()
+        if '=' in value:
+            alias, target = (part.strip() for part in value.split('=', 1))
+            result.update(alias=alias, name=generic_free(qualified(target)))
+            return result
+        result.update(namespace=not result['static'], name=generic_free(qualified(value)))
+        return result
+    if value.startswith('namespace '):
+        result.update(namespace=True, name=qualified(value[len('namespace '):].strip()))
+        return result
+    if '=' in value:  # C++ type alias: using Name = Type;
+        alias, target = (part.strip() for part in value.split('=', 1))
+        result.update(alias=alias, name=generic_free(qualified(target)))
+        return result
+    target = qualified(value.removeprefix('typename ').strip())
+    result.update(alias=target.rsplit('.', 1)[-1], name=target)
+    return result
+
+
+def family(language):
+    """C and C++ share one linkage namespace (headers, extern "C")."""
+    return 'cpp' if language in {'c', 'cpp'} else language
+
+
 def parameter_type(parameter):
     """Keep declarator shape (arrays/references/pointers), excluding its name."""
     modifiers = ' '.join(text(c) for c in parameter.named_children if c.type in {'modifier', 'type_qualifier'})
@@ -71,7 +130,7 @@ def scan_native(graph, path, source, file_id):
         return False
     tree = parser.parse(source.encode('utf-8'))
     root = tree.root_node
-    if path.suffix.lower() == '.h':
+    if path.suffix.lower() == '.h' and not CPP_HEADER_MARKERS.search(source):
         # Prefer C for C-compatible headers; C++ constructs select the C++ grammar.
         from tree_sitter import Parser
         try:
@@ -120,10 +179,29 @@ def scan_native(graph, path, source, file_id):
                 graph._native_pending.append({'kind': 'import', 'source': module, 'name': target[1:-1], 'path': filename,
                     'local': target.startswith('"'), 'language': language, 'line': node.start_point.row + 1})
             return
-        if node.type == 'using_directive':
-            graph._native_pending.append({'kind': 'using', 'source': module,
-                'name': text(node).removeprefix('using ').removesuffix(';').strip(), 'language': language, 'path': filename})
+        if node.type in {'using_directive', 'using_declaration'}:
+            using = parse_using(text(node), language)
+            if using is None:
+                return
+            usings = graph.__dict__.setdefault('_native_usings', {})
+            entry = usings.setdefault(filename, {'namespaces': [], 'aliases': {}, 'static': []})
+            if using['alias']:
+                entry['aliases'][using['alias']] = using['name']
+            elif using['static']:
+                entry['static'].append(using['name'])
+            elif using['namespace']:
+                entry['namespaces'].append(using['name'])
+            if using['namespace'] or language == 'csharp':
+                graph._native_pending.append({'kind': 'using', 'source': module, 'name': using['name'],
+                    'language': language, 'path': filename, 'line': node.start_point.row + 1,
+                    'static': using['static'], 'alias': using['alias']})
             return
+        if node.type in {'object_creation_expression', 'new_expression'}:
+            created = generic_free(qualified(text(node.child_by_field_name('type'))))
+            if created:
+                graph._native_pending.append({'kind': 'instantiates', 'source': function or owner,
+                    'name': created, 'scope': scope, 'path': filename, 'language': language,
+                    'line': node.start_point.row + 1})
         if node.type in {'namespace_definition', 'namespace_declaration'}:
             name = text(node.child_by_field_name('name')) or '(anonymous)'
             child_owner, child_scope = add('package', name, node, owner, scope, classification='namespace')
@@ -190,6 +268,7 @@ def scan_native(graph, path, source, file_id):
             name = qualified(text(target))
             call_scope = scope
             member_this = False
+            receiver_name = member_name = None
             if target is not None and target.type in {'field_expression', 'member_access_expression'}:
                 receiver = target.child_by_field_name('argument') or target.child_by_field_name('expression')
                 field = target.child_by_field_name('field') or target.child_by_field_name('name')
@@ -203,8 +282,14 @@ def scan_native(graph, path, source, file_id):
                         lexical_owner = graph.g.nodes[lexical_owner].attrs['owner']
                 if text(receiver) != 'this':
                     name = '?' + name  # Receiver type is not established by syntax alone.
+                    if receiver is not None and receiver.type in RECEIVER_NAMES:
+                        # A receiver that names a type (static call) is bound later
+                        # only when it resolves to exactly one class.
+                        receiver_name = generic_free(qualified(text(receiver)))
+                        member_name = text(field)
             args = node.child_by_field_name('arguments')
-            graph._native_pending.append({'kind': 'calls', 'source': function, 'name': name,
+            receiver_fact = {'receiver': receiver_name, 'member': member_name} if name.startswith('?') and receiver_name else {}
+            graph._native_pending.append({**receiver_fact, 'kind': 'calls', 'source': function, 'name': name,
                 'scope': call_scope, 'path': filename, 'member_this': member_this,
                 'absolute': text(target).startswith(('::', 'global::')),
                 'language': language, 'arity': len(args.named_children) if args is not None else 0,
@@ -238,14 +323,77 @@ def scan_native(graph, path, source, file_id):
     return True
 
 
+def _normalize(parts):
+    """Lexically normalize path parts; None when the path escapes the root."""
+    out = []
+    for part in parts:
+        if part == '..':
+            if not out:
+                return None
+            out.pop()
+        elif part not in {'.', ''}:
+            out.append(part)
+    return '/'.join(out)
+
+
+def _common_prefix(left, right):
+    count = 0
+    for a, b in zip(left.split('/'), right.split('/')):
+        if a != b:
+            break
+        count += 1
+    return count
+
+
+def resolve_include(fact, modules, include_dirs, suffix_index):
+    """Resolve ``#include`` like a compiler, then by unique path suffix.
+
+    Returns ``(module_ids, method)``. Relative includes that escape the analysed
+    root never fall back to same-named files elsewhere.
+    """
+    name = fact['name'].replace('\\', '/')
+    including_dir = str(PurePosixPath(fact['path']).parent)
+    including_dir = '' if including_dir == '.' else including_dir
+    if fact['local']:
+        relative = _normalize((including_dir + '/' + name).split('/'))
+        if relative is None:
+            return [], 'escapes_root'
+        if relative in modules:
+            return [modules[relative]], 'relative'
+    direct = _normalize(name.split('/'))
+    if direct is None:
+        return [], 'escapes_root'
+    if direct in modules:
+        return [modules[direct]], 'root'
+    for directory in include_dirs.get(fact['path'], []) + include_dirs.get('*', []):
+        candidate = _normalize(((directory + '/') if directory else '').split('/') + direct.split('/'))
+        if candidate and candidate in modules:
+            return [modules[candidate]], 'include_directory'
+    found = suffix_index.get(direct, [])
+    if len(found) == 1:
+        return [modules[found[0]]], 'unique_suffix'
+    if len(found) > 1:
+        # Prefer the header that shares the longest directory prefix with the
+        # includer (same component), as IDE indexers do; ties stay ambiguous.
+        ranked = sorted(found, key=lambda path: -_common_prefix(path, fact['path']))
+        best = _common_prefix(ranked[0], fact['path'])
+        if best > 0 and _common_prefix(ranked[1], fact['path']) < best:
+            return [modules[ranked[0]]], 'nearest_suffix'
+        return [modules[path] for path in found], 'ambiguous'
+    return [], 'system_or_external' if not fact['local'] else 'not_found'
+
+
 def resolve_native(graph):
     """Link only unique lexical identities, leaving unresolved facts explicit."""
     facts = graph._native_pending
     graph._native_pending = []
+    usings = graph.__dict__.pop('_native_usings', {})
+    include_dirs = graph.__dict__.get('_include_directories', {})
     symbols = {}
     bindings = {}
     modules = {}
-    for key, node in graph.g.nodes.items():
+    namespaces = {}
+    for key, node in list(graph.g.nodes.items()):
         if node.attrs.get('extraction') != 'tree_sitter':
             continue
         if node.type == 'module':
@@ -253,7 +401,37 @@ def resolve_native(graph):
         if node.type == 'variable':
             bindings.setdefault(node.attrs['owner'], set()).add(node.attrs['name'])
         if node.type in {'function', 'class', 'package'}:
-            symbols.setdefault((node.attrs['language'], node.attrs['qualified_name'], node.type), []).append(key)
+            symbols.setdefault((family(node.attrs['language']), node.attrs['qualified_name'], node.type), []).append(key)
+        if node.type == 'package':
+            namespaces.setdefault((family(node.attrs['language']), node.attrs['qualified_name']), []).append(key)
+    suffix_index = {}
+    for path in modules:
+        parts = path.split('/')
+        for depth in range(len(parts)):
+            suffix_index.setdefault('/'.join(parts[depth:]), []).append(path)
+
+    def namespace_node(language, name):
+        """One canonical node per namespace; per-file declarations are parts of it."""
+        parts = namespaces.get((family(language), name))
+        if not parts:
+            return None
+        key = f'namespace:{family(language)}:{name}'
+        if key not in graph.g.nodes:
+            graph.g.upsert_node(key, 'namespace', name=name.rsplit('.', 1)[-1], qualified_name=name,
+                                language=family(language), declarations=len(parts))
+            for part in parts:
+                graph.g.add_edge(part, key, 'part_of')
+        return key
+
+    def visible_bindings(owner):
+        names = set()
+        while owner in graph.g.nodes and graph.g.nodes[owner].type == 'function':
+            names |= bindings.get(owner, set())
+            owner = graph.g.nodes[owner].attrs.get('owner')
+        return names
+
+    def lookup(language, full, kind):
+        return symbols.get((family(language), full, kind), [])
 
     def candidates(fact, kind):
         name, scope = fact['name'], fact.get('scope', '')
@@ -261,12 +439,15 @@ def resolve_native(graph):
             return []
         if kind == 'function' and not fact.get('member_this') and name in bindings.get(fact['source'], set()):
             return []
+        file_usings = usings.get(fact.get('path'), {})
+        head, _, rest = name.partition('.')
+        if head in file_usings.get('aliases', {}):
+            name = file_usings['aliases'][head] + ('.' + rest if rest else '')
         scopes = ['' if fact.get('absolute') else scope]
         while scopes[-1]:
             scopes.append(scopes[-1].rsplit('.', 1)[0] if '.' in scopes[-1] else '')
-        for prefix in scopes:
-            full = '.'.join(filter(None, [prefix, name]))
-            found = symbols.get((fact['language'], full, kind), [])
+
+        def filtered(found):
             if kind == 'function':
                 found = [key for key in found if not graph.g.nodes[key].attrs.get('internal_linkage') or graph.g.nodes[key].attrs['path'] == fact['path']]
                 # Lookup chooses the nearest name before overload compatibility.
@@ -274,14 +455,27 @@ def resolve_native(graph):
                 if found:
                     compatible = [key for key in found if graph.g.nodes[key].attrs['parameter_count'] == fact['arity']]
                     if not compatible:
-                        return []
+                        return None
                     found = compatible
                 definitions = [key for key in found if graph.g.nodes[key].attrs.get('has_body')]
                 found = definitions or found
+            return found
+
+        for prefix in scopes:
+            found = filtered(lookup(fact['language'], '.'.join(filter(None, [prefix, name])), kind))
+            if found is None:
+                return []
             local = [key for key in found if graph.g.nodes[key].attrs['path'] == fact['path']]
             if local or found:
                 return local or found
-        return []
+        if fact.get('absolute'):
+            return []
+        # Names imported by using directives / using namespace, then static usings.
+        imported = []
+        for namespace in file_usings.get('namespaces', []) + file_usings.get('static', []):
+            found = filtered(lookup(fact['language'], namespace + '.' + name, kind)) or []
+            imported.extend(key for key in found if key not in imported)
+        return imported
 
     for fact in facts:
         if fact['kind'] == 'owns':
@@ -294,30 +488,55 @@ def resolve_native(graph):
                     owner = match[0]; target.attrs['owner'] = owner
             graph.g.add_edge(owner, fact['target'], 'defines')
             continue
+        method = 'unique_lexical'
         if fact['kind'] == 'import':
-            raw = PurePosixPath(fact['path']).parent / fact['name'].replace('\\', '/')
-            # Lexically normalize relative includes without touching the filesystem.
-            parts = []
-            escaped = False
-            for part in raw.parts:
-                if part == '..' and parts:
-                    parts.pop()
-                elif part == '..':
-                    escaped = True
-                elif part not in {'.', '..'}:
-                    parts.append(part)
-            paths = ([] if escaped else ['/'.join(parts), fact['name']]) if fact['local'] else [fact['name']]
-            matches = [modules[p] for p in paths if p in modules]
-            match = matches[:1]
+            match, method = resolve_include(fact, modules, include_dirs, suffix_index)
+        elif fact['kind'] == 'using':
+            canonical = namespace_node(fact['language'], fact['name'])
+            match = [canonical] if canonical else (candidates({**fact, 'absolute': True}, 'class')
+                                                   if fact.get('static') or fact.get('alias') else [])
+            method = 'namespace' if canonical else 'type'
+        elif fact['kind'] == 'calls' and fact.get('receiver'):
+            match = []
+            receiver = fact['receiver']
+            if receiver.split('.', 1)[0] not in visible_bindings(fact['source']):
+                owner_class = candidates({**fact, 'name': receiver}, 'class')
+                if len(owner_class) == 1:
+                    qualified_name = graph.g.nodes[owner_class[0]].attrs['qualified_name']
+                    match = candidates({**fact, 'name': qualified_name + '.' + fact['member'], 'absolute': True}, 'function')
+                    method = 'static_receiver'
         else:
-            match = candidates(fact, 'function' if fact['kind'] == 'calls' else 'class' if fact['kind'] == 'inherits_from' else 'package')
+            kind = {'calls': 'function', 'inherits_from': 'class', 'instantiates': 'class'}.get(fact['kind'], 'package')
+            match = candidates(fact, kind)
         resolved = len(match) == 1
         if resolved:
             target = match[0]
         else:
             target = f"external:{fact['language']}:{fact['path']}:{fact['name']}"
+            reason = 'ambiguous' if len(match) > 1 else ('system_or_external' if method == 'system_or_external' else 'not_resolved')
             graph.g.upsert_node(target, 'external_symbol', name=fact['name'].lstrip('?'),
-                language=fact['language'], resolved=False, reason='ambiguous' if len(match) > 1 else 'not_resolved')
+                language=fact['language'], resolved=False, reason=reason)
         graph.g.add_edge(fact['source'], target, 'imports' if fact['kind'] in {'import', 'using'} else fact['kind'],
                          name=fact['name'].lstrip('?'), start=fact.get('line'), resolved=resolved,
-                         resolution='unique_lexical' if resolved else 'unresolved', extraction='tree_sitter')
+                         resolution=method if resolved else 'unresolved', extraction='tree_sitter')
+    link_declarations(graph)
+
+
+def link_declarations(graph):
+    """Connect C/C++ prototypes to their unique definition (header -> source)."""
+    definitions = {}
+    declarations = []
+    for key, node in graph.g.nodes.items():
+        attrs = node.attrs
+        if node.type != 'function' or attrs.get('extraction') != 'tree_sitter' or family(attrs.get('language')) != 'cpp':
+            continue
+        identity = (attrs['qualified_name'], tuple(attrs.get('parameter_types', [])), attrs.get('qualifiers', ''))
+        if attrs.get('has_body'):
+            definitions.setdefault(identity, []).append(key)
+        else:
+            declarations.append((key, identity))
+    for key, identity in declarations:
+        found = [d for d in definitions.get(identity, [])
+                 if not graph.g.nodes[d].attrs.get('internal_linkage') or graph.g.nodes[d].attrs['path'] == graph.g.nodes[key].attrs['path']]
+        if len(found) == 1 and found[0] != key:
+            graph.g.add_edge(key, found[0], 'implemented_by', resolution='unique_signature', extraction='tree_sitter')

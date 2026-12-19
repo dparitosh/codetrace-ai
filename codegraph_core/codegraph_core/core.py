@@ -56,7 +56,11 @@ class ScanConfig:
     excludes: Set[str] = field(default_factory=lambda: {
         ".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build",
         "target", "bin", "obj", ".idea", ".pytest_cache",
-        ".runtime",
+        ".runtime", ".vs", ".vscode", ".gradle", ".mvn", ".tox", ".nox", ".mypy_cache",
+        ".ruff_cache", ".next", ".nuxt", ".svelte-kit", ".angular", ".turbo", ".parcel-cache",
+        ".cache", "coverage", "htmlcov", "bower_components", "jspm_packages", "vendor", "Pods",
+        "DerivedData", ".terraform", "site-packages", "__generated__", "CMakeFiles",
+        "cmake-build-debug", "cmake-build-release", "TestResults", "ipch",
     })
     max_file_size: int = 2_000_000
     include_tests: bool = True
@@ -65,6 +69,9 @@ class ScanConfig:
     # Accept `.xml` files whose content declares an IP-XACT namespace even when
     # `.xml` itself is not a configured extension (other XML is not analysed).
     detect_ipxact: bool = True
+    # Build manifests (.csproj/.vcxproj/.sln/CMakeLists.txt/compile_commands.json)
+    # supply project membership, references and C/C++ include directories.
+    include_manifests: bool = True
 
     def allowed_extensions(self) -> Set[str]:
         return {'.' + value.lower().lstrip('.') for value in (self.extensions or DEFAULT_EXTENSIONS)}
@@ -75,8 +82,12 @@ class ScanConfig:
         return (self.detect_ipxact and Path(str(name)).suffix.lower() == IPXACT_EXTENSION
                 and IPXACT_EXTENSION not in self.allowed_extensions())
 
+    def is_manifest(self, name) -> bool:
+        from .project_scanner import is_manifest
+        return self.include_manifests and is_manifest(name)
+
     def accepts(self, name, content: Optional[str] = None) -> bool:
-        if Path(str(name)).suffix.lower() in self.allowed_extensions():
+        if Path(str(name)).suffix.lower() in self.allowed_extensions() or self.is_manifest(name):
             return True
         if content is None or not self.sniffs(name):
             return False
@@ -115,6 +126,23 @@ class CodeGraph:
             key = extension.lower() if extension.startswith(".") else "." + extension.lower()
             self._scanners[key] = scanner
 
+    def _dispatch(self, path: Path, source: str, file_id: str) -> None:
+        if self.config.is_manifest(path):
+            from .project_scanner import scan_manifest
+            scan_manifest(self, path, source, file_id)
+            return
+        self._scanners.get(path.suffix.lower(), self._scan_generic_file)(path, source, file_id)
+
+    def _resolve(self) -> None:
+        from .project_scanner import resolve_projects
+        from .native_scanner import resolve_native
+        from .hdl_scanner import resolve_hdl
+        self.__dict__.pop('_include_directories', None)
+        resolve_projects(self)
+        resolve_native(self)
+        resolve_hdl(self)
+        self.__dict__.pop('_include_directories', None)
+
     def scan(self, paths: List[str], excludes: Optional[List[str]] = None, *, reset: bool = True):
         excluded = set(self.config.excludes) | set(excludes or [])
         if reset:
@@ -123,6 +151,8 @@ class CodeGraph:
             self._native_pending.clear()
             for pending in self._hdl_pending.values():
                 pending.clear()
+            for transient in ('_project_pending', '_native_usings', '_include_directories'):
+                self.__dict__.pop(transient, None)
         start = time.time()
         files_scanned = 0
         for base in paths:
@@ -131,7 +161,8 @@ class CodeGraph:
             for path in candidates:
                 if any(part in excluded for part in path.parts):
                     continue
-                if path.suffix.lower() not in self.config.allowed_extensions() and not self.config.sniffs(path):
+                if (path.suffix.lower() not in self.config.allowed_extensions() and not self.config.sniffs(path)
+                        and not self.config.is_manifest(path)):
                     continue
                 if not self.config.include_tests and ("test" in path.stem.lower() or "tests" in path.parts):
                     continue
@@ -147,12 +178,9 @@ class CodeGraph:
                 self.g.upsert_node(file_id, "file", path=path.as_posix(), extension=path.suffix.lower(),
                                    file_text_sha256=hashlib.sha256((source.removeprefix("\ufeff") if path.suffix.lower()==".py" else source).encode("utf-8")).hexdigest(),
                                    loc=source.count("\n") + 1, nonempty=bool(source.lstrip('\ufeff').strip()))
-                self._scanners.get(path.suffix.lower(), self._scan_generic_file)(path, source, file_id)
+                self._dispatch(path, source, file_id)
                 files_scanned += 1
-        from .native_scanner import resolve_native
-        from .hdl_scanner import resolve_hdl
-        resolve_native(self)
-        resolve_hdl(self)
+        self._resolve()
         self.last_scan_time = time.time()
         return {"seconds": round(self.last_scan_time - start, 3), "files": files_scanned,
                 "nodes": len(self.g.nodes), "edges": sum(len(e) for e in self.g.edges.values())}
@@ -165,6 +193,8 @@ class CodeGraph:
             self._native_pending.clear()
             for pending in self._hdl_pending.values():
                 pending.clear()
+            for transient in ('_project_pending', '_native_usings', '_include_directories'):
+                self.__dict__.pop(transient, None)
         start = time.time()
         files_scanned = 0
         for source_file in sources:
@@ -184,12 +214,9 @@ class CodeGraph:
             self.g.upsert_node(file_id, "file", path=path.as_posix(), extension=extension,
                                file_text_sha256=hashlib.sha256((content.removeprefix("\ufeff") if extension==".py" else content).encode("utf-8")).hexdigest(),
                                loc=content.count("\n") + 1, nonempty=bool(content.lstrip('\ufeff').strip()))
-            self._scanners.get(extension, self._scan_generic_file)(path, content, file_id)
+            self._dispatch(path, content, file_id)
             files_scanned += 1
-        from .native_scanner import resolve_native
-        from .hdl_scanner import resolve_hdl
-        resolve_native(self)
-        resolve_hdl(self)
+        self._resolve()
         self.last_scan_time = time.time()
         return {"seconds": round(self.last_scan_time - start, 3), "files": files_scanned,
                 "nodes": len(self.g.nodes), "edges": sum(len(e) for e in self.g.edges.values())}

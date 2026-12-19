@@ -42,8 +42,10 @@ def assess_graph_quality(graph):
         raise HTTPException(status_code=422, detail="No supported source files were selected")
     functions = [node for node in nodes if node["type"] == "function"]
     classes = [node for node in nodes if node["type"] == "class"]
-    assessable_files = [node for node in files if node['properties'].get('nonempty', True)]
-    failed_files = [node for node in files if node['properties'].get('parse_status') in {'failed', 'partial'}]
+    # Build manifests describe projects, not code; they do not affect code metrics.
+    source_files = [node for node in files if node['properties'].get('classification') != 'build_manifest']
+    assessable_files = [node for node in source_files if node['properties'].get('nonempty', True)]
+    failed_files = [node for node in source_files if node['properties'].get('parse_status') in {'failed', 'partial'}]
     function_count_available = bool(assessable_files) and all(
         node['properties'].get('parse_status') == 'parsed' for node in assessable_files)
     dependency_count = sum(edge['type'] in {'calls', 'imports', 'inherits_from'} for edge in edges)
