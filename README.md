@@ -252,9 +252,73 @@ Live OpenAPI: `/docs`. Source endpoints remain available for programmatic analys
 
 GitLab sources accept HTTPS project URLs; self-hosted instances require adding their hostname to `GITLAB_ALLOWED_HOSTS`. Programmatic GitLab clones do not use host credential helpers. For private access, configure a managed Git source with `token_env` and synchronize that source; the plain GitLab URL endpoint has no credential-input contract. [Lifecycle manifests](docs/trace-knowledge-graph.md) add explicit requirement/test/product links. [Agent integration](docs/vscode-agent.md) describes the source-context contract.
 
-Python uses AST-based extraction with limited intra-module call resolution. C, C++ and C# use Tree-sitter syntax parsers to extract namespaces, types, callable declarations, parameters, local variables, includes/usings and inheritance. Unique lexical calls, including supported cross-file calls, become graph evidence; ambiguous overloads and unknown receivers remain unresolved. The source-analysis page reports language and parser coverage, and the graph distinguishes native type classifications. Re-run the installer for parser dependencies, restart and synchronize the source to refresh existing snapshots.
+### Analysing any codebase
 
-Native analysis does not compile projects or evaluate macros, build conditions, type aliases, virtual dispatch or project/build metadata. Deferred lambda calls are omitted. Syntax recovery produces a partial result and suppresses the overall quality grade. If a grammar is unavailable, the structural fallback reports a warning. Other languages retain heuristic symbol extraction. The typed Python architecture audit remains Python-only. Cross-module resolution and complete package-cycle detection remain incomplete. Security checks are limited static patterns, not a complete vulnerability/SBOM scanner.
+CodeTrace analyses a folder as it is checked out: no build, compiler or package
+download is needed. What each language yields:
+
+| Language | Extraction | Resolved to real files/symbols |
+| --- | --- | --- |
+| C, C++ | Tree-sitter: namespaces, types, functions, parameters, locals, macros, includes, inheritance, `new` | `#include` via the including file, the repo root, CMake / `compile_commands.json` / `.vcxproj` include directories, then a unique (or nearest) path suffix; system headers become one shared node each. Calls via lexical scope, `using namespace`, typed receivers, inherited members and macros; prototypes link to definitions (`implemented_by`). |
+| C# | Tree-sitter: namespaces, types, members, properties, usings, `new` | `using` (incl. aliases and `using static`) to one canonical namespace node; static calls through type names; member calls through declared/`var` types of locals, parameters, fields and properties, including base classes. |
+| Python | AST with symbol tables | Imports and intra-module calls. |
+| JavaScript / TypeScript | Lexical | Relative imports with extension and `index` inference, `.js`→`.ts` ESM imports, `tsconfig`/`jsconfig` `baseUrl` and `paths`, workspace packages by `package.json` name; packages and assets are labelled. |
+| Java, Kotlin, Scala, Groovy | Lexical | Imports to the file declaring the type (`package` + file name); wildcard imports to package nodes. |
+| Go | Lexical | Imports to package directories through `go.mod`. |
+| Rust | Lexical | `mod`, `crate::`/`self::`/`super::` paths and workspace crates. |
+| Ruby, PHP | Lexical | `require_relative`, includes and PSR-4 `use` through `composer.json`. |
+| SystemVerilog, Verilog, IP-XACT | Structural | See below. |
+
+Build manifests become project nodes: Visual Studio `.sln`, MSBuild
+`.csproj`/`.vbproj`/`.fsproj`/`.vcxproj` (project and NuGet references, file
+membership, include directories) and CMake targets (sources, include directories,
+`target_link_libraries`). Project-defined specifier macros (`DLLEXPORT`, `FMT_API`)
+and namespace block macros (`LIB_BEGIN_NAMESPACE`) are expanded before C/C++ parsing,
+keeping line numbers, so they no longer hide declarations.
+
+Resolution is precision-first: an edge is added only when the target is unique, and
+every edge records how it was resolved (`resolution`). Anything else stays an explicit
+`external_symbol` with a `reason`: `system_or_external`, `external_package`,
+`external_namespace`, `external_library` (no analysed file declares the name),
+`asset`, `ambiguous` or `not_resolved`.
+
+Folder scans honour nested `.gitignore` files, skip common dependency/build/cache
+folders for every ecosystem (`node_modules`, `vendor`, `.venv`, `target`, `bin`/`obj`,
+`.gradle`, `.next`, `Pods`, `CMakeFiles`, ...) and skip generated or minified files
+(`*.min.js`, `*_pb2.py`, `*.pb.go`, `*.Designer.cs`, "Code generated ... DO NOT EDIT"
+banners, lock files). Oversized and non-UTF-8 files are skipped instead of failing the
+whole analysis. Every skip is counted in `metadata.skipped` with examples in
+`metadata.skipped_examples`, and the browser shows the same breakdown. Set
+`SOURCE_RESPECT_GITIGNORE=false` or `SOURCE_SKIP_GENERATED=false` to analyse those
+files too.
+
+Default limits fit repositories of up to about 10,000 source files. As a reference,
+3,700 mixed C/C++/C#/TS/Java/Go/Rust files produced 165,000 nodes and 292,000 edges in
+about 18 seconds with 0.8 GB of memory. For larger monorepos raise `MAX_LOCAL_FILES`,
+`MAX_LOCAL_PAYLOAD_BYTES`, `MAX_GRAPH_NODES` and `MAX_GRAPH_EDGES` together, or analyse
+a sub-folder.
+
+Measured on public repositories (share of in-repository references that resolve;
+platform and third-party references excluded):
+
+| Repository | Files | Imports / includes | Calls |
+| --- | ---: | ---: | ---: |
+| redis (C) | 1,007 | 84% | 95% |
+| fmt (C++) | 92 | 81% | 51% |
+| eShop (C#) | 580 | 100% | 36% |
+| excalidraw (TS monorepo) | 880 | 99% | n/a |
+| okhttp (Kotlin/Java) | 697 | 100% | n/a |
+| gin (Go) | 99 | 90% | n/a |
+| ripgrep (Rust workspace) | 119 | 85% | n/a |
+
+C++ call resolution is lower on template-heavy code because overloads and template
+arguments are not type-checked; C# member calls through untyped or chained
+expressions, extension methods and LINQ stay unresolved. Non-C-family languages
+resolve imports, not calls.
+
+Hardware design sources are read structurally. SystemVerilog and Verilog files (`.sv`, `.svh`, `.v`, `.vh`) yield modules, interfaces (with modports), programs, packages, classes, functions/tasks, ports with direction and type, parameters/localparams, package imports, class inheritance and module/interface instances with their parameter overrides and named or positional port connections. IP-XACT XML (IEEE 1685-2009/2014/2022 and SPIRIT 1.x) is detected by its namespace, so other `.xml` files stay excluded; components contribute ports, bus interfaces (mode, bus type, port maps), parameters, the HDL module named by their instantiation/view and their file-set sources, and designs contribute component instances and interconnections. An instance or reference is linked only to an unambiguous definition (same file, then same directory, then a unique name); otherwise it remains an unresolved external symbol. Macros, `ifdef` branches and generate conditions are not evaluated, and no simulator, preprocessor or synthesis tool is run. XML with DTD or entity declarations is rejected.
+
+Native analysis does not compile projects or evaluate function-like macros, build conditions, type aliases, template instantiation or virtual dispatch; build metadata is read as described above, without evaluating conditions or variables other than the source-directory ones. Deferred lambda calls are omitted. Syntax recovery produces a partial result and suppresses the overall quality grade. If a grammar is unavailable, the structural fallback reports a warning. Other languages use lexical symbol extraction. The typed Python architecture audit remains Python-only. Cross-module resolution and complete package-cycle detection remain incomplete. Security checks are limited static patterns, not a complete vulnerability/SBOM scanner.
 
 ## Verification and cleanup
 
@@ -266,7 +330,13 @@ npm test -- --run
 npm run build
 ```
 
-On macOS/Linux use `.venv/bin/python` and the same npm commands. Run the core/API and frontend checks locally on each supported operating system. Hosted Actions workflows and the obsolete remote-analysis CLI have been removed.
+On macOS/Linux use `.venv/bin/python` and the same npm commands. Run the core/API and frontend checks locally on each supported operating system.
+
+To verify a clean-machine install end to end, run `python scripts/verify_clean_install.py`
+on each operating system (or from any CI runner). It copies the checkout without
+`.venv`, `node_modules`, data or local settings to a temporary folder, installs it with
+`install.ps1`/`install.sh`, and runs the backend tests, frontend type-check, lint,
+tests and build. Hosted Actions workflows and the obsolete remote-analysis CLI have been removed.
 
 To uninstall development dependencies, stop the services and remove only this checkout's `.venv` and `frontend/node_modules` directories. Generated `frontend/dist`, `.runtime`, and log directories may also be removed. Keep `.env.local` if you want to preserve your settings; deleting these folders does not uninstall system Python or Node.js.
 
@@ -304,3 +374,166 @@ Choose **Dependencies**, **Dependents**, **Shortest dependency path**, or **Full
 The **Lineage graph** provides hierarchical/force layouts, zoom, fit, pause and node inspection. **Data table · AG Grid** is separate and contains all matching resources and dependency relationships. The canvas and SVG diagram show at most 200 nodes and 500 edges; counts disclose any truncation. After approving the snapshot in **Review center**, export the diagram as SVG or the complete analysis as JSON. Exports recheck server approval and session ownership, then verify the returned snapshot digest.
 
 Arrows mean **consumer → dependency**. Repository inventory membership never creates a dependency shortcut. Application roots come only from declared npm root dependencies (including development/optional dependencies), CycloneDX metadata-root dependency assertions, or SPDX document `DESCRIBES`/`DESCRIBED_BY` relationships. CycloneDX references back to a metadata-only application root retain their direction and cycles. Without explicit root evidence, select a component as the starting point. Unresolved npm declarations produce a visible incomplete-lineage warning, with required/development/optional evidence retained in the snapshot, generated SBOM and JSON analysis export. Optional dependencies may be absent for the current platform or installation scope. Peer/workspace resolution and runtime reachability remain incomplete; these views do not assert vulnerabilities or exploitability.
+
+
+### Custom group technology, cellular grouping and product-line optimization
+
+Open **Source analysis → Product-line optimization** after analyzing any supported
+configured folder. The custom `CT-GT-CELL-2` algorithm builds a file/function × unit
+incidence matrix, alternates binary row/column ranks to a stable order (maximum
+20 passes), and suggests cells using complete-link dependency overlap. It uses
+its own deterministic traversal/clustering code; generic community detection and
+LLM-generated savings are not used. Cells are candidates for human domain review.
+
+Set `OPTIMIZATION_UNITS` in root `.env.local` or supply units in the page's JSON
+controls. Each unit has an ID, exact relative `entrypoints`, optional `features`,
+and a `kind` of `deployment` or `product_variant`. Explicit callable graph IDs can
+be used as roots for resolved static call reachability. Declared FastAPI routes and
+Python main-guard calls seed callable reachability within explicit unit dependency
+closures; other frameworks and tool registries require explicit callable IDs.
+No runtime execution is observed. Without units, directory groups
+are disclosed as structural proxies. Unresolved entrypoints are reported instead
+of being interpreted as proof of zero dependencies. Feature labels are not a
+validated mandatory/optional/alternative/requires/excludes feature model.
+
+The separate Projection, Incidence matrices, Refactoring candidates and Product-line
+engineering views share the frozen source snapshot. Planning adoption and retained
+wrapper lines are editable assumptions. Reduction counts cover eligible duplicate
+fingerprints only; function consolidation does not imply file deletion. Tests and
+fixtures are excluded from estimates by default, configured entrypoint files and
+Python package initializers are protected, and overlapping declaration spans are
+not counted twice. Parser coverage, unresolved calls and preview limits remain
+visible. Python uses name-normalized AST fingerprints; C/C++/C# use exact parsed
+declaration fingerprints. Other supported text languages still contribute file
+incidence/exact-file evidence, but no unsupported callable-equivalence claim.
+
+Approve the exact source snapshot before exporting full CSV matrices, call evidence,
+analysis JSON and a receipt with artifact hashes. File-derived function incidence
+is separate from resolved static callable reachability. No code is rewritten or deleted;
+a projection is not measured performance, safe semantic equivalence, completed
+refactoring or actual savings. Every proposal needs contract/security/transaction
+review and a product-configuration test matrix.
+
+For a read-only assessment and detailed HTML report outside the source folder:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/product_line_analysis.py --source D:/Projects/App --output ../reports/app --exclude logs outputs
+# Optional: --units-manifest path/to/units.json
+# Optional authorized model advisory: --llm-env path/to/private/.env.local
+```
+
+A units file may be a ProductUnit JSON array, or a deployment manifest with
+`services`/`workers` records containing `id` and Python `module` entrypoints.
+Module file/package resolution must be unique; missing roots stay explicit.
+The optional LLM stage uses the selected dotenv file's `OPENAI_API_KEY`,
+`OPENAI_MODEL` and `OPENAI_BASE_URL` to review bounded metadata. Do not enable it
+without authorization for the payload/destination. It never receives the dotenv
+contents or determines numeric savings. Keys are not copied into source, logs or
+reports; the report distinguishes advisory/failed/not-requested status.
+
+Scan limits and exclusions are recorded in the receipt. Raw input digests are
+retained separately from Python BOM-normalized text fingerprints. Source files
+can change during a folder scan, so the report does not claim an atomic checkout.
+Changing parser/fingerprint extraction requires resynchronizing old snapshots.
+
+
+### Capability, feature and product classification
+
+The optimization assessment accepts a repository-specific `product_context` and
+OpenAPI JSON documents, with no built-in business domain or PMem service names.
+Define a family, capabilities (id, label, description, owner), features
+(capability_id, kind, requires/excludes, alternative_group, binding_time), and
+products with selected feature IDs. Features map to relative `paths` selectors,
+exact `function_ids`, and `operation_ids`. Path selectors use case-sensitive glob
+matching over the complete relative path (`*` may cross directories). A path
+mapping gives file-derived function evidence; an exact function mapping never
+classifies its siblings. These are supplied declarations, not verified behavior.
+Alternative groups require exactly one member per declared product. Constraint
+checks do not build or test that product.
+
+Open **Capabilities & features** after Run custom analysis. Upload at most eight
+OpenAPI 3.x / Swagger 2.0 JSON documents (1 MB each). YAML must first be converted
+to JSON. Paths, methods, operation IDs, summary and tags become contract evidence;
+external references and server URLs are never fetched. Use a qualified operation
+identity such as `contract-1:exportReport` when operation names overlap. Contract
+mappings do not prove source handlers or runtime behavior. Supplied documents
+may link text to feature IDs; text contributes to lexical proposals only.
+
+**Request AI classification proposals** is opt-in. It uses the existing session
+Ollama connection or centrally configured `AI_PROVIDER`, `AI_BASE_URL`, `AI_MODEL`,
+`AI_TOKEN_ENV` and authentication header. For OpenAI-compatible endpoints use the
+base through `/v1`; the operation is `/chat/completions`. No project credential is
+copied automatically. Only bounded source names/declaration metadata, selected
+operation metadata and feature definitions are sent, not full source, raw API
+contracts, document bodies or keys. Missing feature models can receive provisional
+AI taxonomy suggestions. Returned feature, artifact and evidence IDs are checked;
+semantic correctness still requires review. Provider failure/invalid output is
+reported explicitly and never becomes a verified mapping.
+
+Adding a suggestion to **draft product context** does not approve it. Review the
+JSON and rerun the assessment. The source approval gates export, not the truth of
+feature classifications. AI proposals are ephemeral and excluded from export;
+configured deterministic mappings, constraints and evidence are exported.
+`OPTIMIZATION_PRODUCT_CONTEXT={}` in root `.env.local` supplies an optional central
+model; empty context keeps classification unresolved. Restart after editing.
+
+The read-only CLI supports `--product-context context.json` and repeated
+`--openapi contract.json` options. Its optional `--llm-env` remains the separate
+metadata advisory report stage, not automatic promotion of feature mappings.
+
+Artifacts sharing the same configured feature set form explicit feature-profile groups with separate file/function counts. These groups and declared product-feature similarity are independent of deployment dependency cells.
+
+
+Approved optimization exports now include the same standalone `report.html` and
+`reduction-chart.svg` as the CLI, alongside complete matrices, call evidence,
+analysis JSON and the artifact-hash receipt. The API and CLI share
+`services/optimization_report.py`. When CLI context/units arguments are omitted,
+the CLI uses the same central optimization settings as the API. A capability-only
+model is supported for provisional feature discovery; existing capability IDs and
+feature ownership references are included in the bounded model context.
+
+
+The standalone HTML report is the business-facing assessment. It includes a
+current/projected comparison, dependency heatmap, separate code-overlap
+coefficients, before/after clustering matrix graphics, a cell-formation network and
+file-cluster summaries. CSVs are optional supporting data. The code coefficient
+measures shared declaration fingerprints, not semantic equivalence; bounded
+comparison coverage is disclosed in the report. Cells still use configured
+complete-link dependency overlap. No source modification is implied by ordering.
+
+
+### Open the visual report inside CodeTrace
+
+After loading a source snapshot, choose **Source analysis → Product-line
+optimization → Open visual report**. The full visual assessment opens in an
+in-app viewer with charts, similarity, clustering and cell-formation sections.
+A separate analysis run or file download is not required. Pending snapshots can be
+previewed with a draft label. **Export approved report & evidence** is available
+inside the viewer after source approval; the server still enforces that approval.
+Changing assumptions, product context or API contracts invalidates the cached
+preview. Closing the viewer returns focus to its opening button.
+
+The preview uses a session-owned POST endpoint and a sandboxed inline document
+with no script/same-origin privileges, restrictive CSP and no external asset
+requests. Supporting files are obtained through approved export, not iframe links.
+The preview validates source snapshot/result identity and remains separate from
+semantic approval of product classifications or realized savings.
+
+
+### Projected reductions with LLM recommendations
+
+Reports now show low/planning/upper removal charts and current, remaining,
+removed and percentage quantities for files and source lines. Small percentages
+retain four decimal places. Zero means no supported removal candidate; grouping
+alone does not establish savings. Similarity cards show the set formula and a
+worked measured example, or an explicitly labelled illustration if none exists.
+
+**Include LLM recommendations** is enabled by default for report preview/export.
+It uses the existing configured central/session AI provider and discloses the
+bounded metadata sent. A fresh generation/export requests advisory explanations
+of computed candidates; cached previews do not call the model again. Export can
+therefore contain a newer advisory than preview. Candidate/evidence IDs are
+validated, and the model cannot replace computed projection fields. A disabled,
+unavailable or invalid model is labelled explicitly; deterministic recommendations
+are never represented as a model answer. Uncheck the option for local-only output.
+No project key or model endpoint is hardcoded or copied into configuration.

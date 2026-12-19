@@ -38,7 +38,15 @@ def source_scan_config(extensions=None):
 @graph_router.get('/configuration', summary='Public source selection and display settings')
 def source_configuration():
     config = source_scan_config()
+    from codegraph_core.hdl_scanner import IPXACT_PATTERN, IPXACT_SNIFF_BYTES
+    from codegraph_core.project_scanner import MANIFEST_EXTENSIONS, MANIFEST_NAMES
+    detected = {'.xml': {'pattern': IPXACT_PATTERN, 'sniff_bytes': IPXACT_SNIFF_BYTES, 'format': 'IP-XACT'}} \
+        if config.sniffs('detected.xml') else {}
     return {'extensions': sorted(config.allowed_extensions()), 'excludes': sorted(config.excludes),
+            'content_detected_extensions': detected,
+            'manifest_extensions': sorted(MANIFEST_EXTENSIONS) if config.include_manifests else [],
+            'manifest_names': sorted(MANIFEST_NAMES) if config.include_manifests else [],
+            'respect_gitignore': settings.SOURCE_RESPECT_GITIGNORE, 'skip_generated': settings.SOURCE_SKIP_GENERATED,
             'max_files': settings.MAX_LOCAL_FILES, 'max_payload_bytes': settings.MAX_LOCAL_PAYLOAD_BYTES,
             'max_file_bytes': config.max_file_size, 'graph_preview_nodes': settings.GRAPH_PREVIEW_NODES,
             'graph_preview_edges': settings.GRAPH_PREVIEW_EDGES,
@@ -127,7 +135,7 @@ def build_graph_from_files(request: LocalGraphRequest) -> Dict[str, Any]:
     from graph.codegraph_integration import CodeGraph
     scan_config = source_scan_config(request.extensions)
     if request.profile == "strict":
-        unsupported = [file.path for file in request.files if Path(file.path).suffix.lower() not in scan_config.allowed_extensions()]
+        unsupported = [file.path for file in request.files if not scan_config.accepts(file.path, file.content)]
         if unsupported:
             raise HTTPException(status_code=422, detail="Strict profile only accepts configured source extensions: " + ", ".join(unsupported[:5]))
     graph = CodeGraph(scan_config)
@@ -139,7 +147,7 @@ def build_graph_from_files(request: LocalGraphRequest) -> Dict[str, Any]:
     if not summary['files']:
         raise HTTPException(422, 'No supported source files were selected')
     digest = hashlib.sha256(json.dumps(sorted((file.path, hashlib.sha256(file.content.encode()).hexdigest()) for file in request.files)).encode()).hexdigest()
-    result = _serialize_graph(graph, {**summary, "source_digest": digest, "source": "local_folder", "analysis_profile": request.profile, "selected_files": len(request.files), "selected_bytes": payload_size, "source_paths": [file.path for file in request.files]})
+    result = _serialize_graph(graph, {**summary, "source_digest": digest, "source": "local_folder", "analysis_profile": request.profile, "selected_files": len(request.files), "selected_bytes": payload_size, "source_paths": [file.path for file in request.files], "source_file_digests": {file.path: hashlib.sha256(file.content.encode()).hexdigest() for file in request.files}})
     from api.quality_routes import assess_graph_quality
     from api.security_routes import scan_local_source
     scanned_paths = {node['properties']['path'] for node in result['nodes'] if node['type'] == 'file'}
@@ -158,48 +166,134 @@ def build_graph_from_files(request: LocalGraphRequest) -> Dict[str, Any]:
 
 def build_graph_from_directory(directory: Path, source: str, project_url: Optional[str] = None) -> Dict[str, Any]:
     from graph.codegraph_integration import CodeGraph
+    from codegraph_core.source_filters import (GITIGNORE, HEADER_BYTES, IgnoreRules, IgnoreStack,
+                                               generated_reason)
+    from codegraph_core.hdl_scanner import IPXACT_SNIFF_BYTES, is_ipxact
     config = source_scan_config()
     files = []
     total = 0
-    skipped = {'unsupported': 0, 'non_utf8': 0, 'symlinks': 0, 'excluded_directories': 0}
-    def unreadable_directory(error):
-        raise HTTPException(422, 'Source folder contains an unreadable directory') from error
+    skipped = {'unsupported': 0, 'non_utf8': 0, 'symlinks': 0, 'excluded_directories': 0,
+               'gitignored': 0, 'oversized': 0, 'generated': 0, 'unreadable': 0}
+    unsupported_extensions = {}
+    skipped_examples: Dict[str, List[str]] = {}
+    ignores = IgnoreStack()
+    if settings.SOURCE_RESPECT_GITIGNORE:
+        # Git also honours the repository-local .git/info/exclude (often used for
+        # machine-specific folders such as bundled runtimes). It has lower
+        # precedence than .gitignore files, so it is added as the first layer.
+        exclude_file = directory / '.git' / 'info' / 'exclude'
+        try:
+            if exclude_file.is_file() and not exclude_file.is_symlink() and exclude_file.stat().st_size <= 1_000_000:
+                ignores.add('', IgnoreRules.from_text(exclude_file.read_text(encoding='utf-8', errors='ignore')))
+        except OSError:
+            pass
+
+    def note(reason: str, relative: str) -> None:
+        skipped[reason] += 1
+        examples = skipped_examples.setdefault(reason, [])
+        if len(examples) < 10:
+            examples.append(relative)
+
+    def unreadable_directory(error: OSError) -> None:
+        # A locked sub-folder (another account's cache, a running database's data
+        # directory) must not fail the whole scan: skip it and report it. Only an
+        # unreadable root means there is nothing to analyse.
+        failed = Path(error.filename) if error.filename else directory
+        try:
+            relative = failed.relative_to(directory).as_posix()
+        except ValueError:
+            relative = ''
+        if relative in ('', '.'):
+            raise HTTPException(422, 'Source folder is not readable') from error
+        note('unreadable', relative + '/')
     for current, directories, names in os.walk(directory, followlinks=False, onerror=unreadable_directory):
+        current_path = Path(current)
+        relative_dir = current_path.relative_to(directory).as_posix()
+        relative_dir = '' if relative_dir == '.' else relative_dir
+        if settings.SOURCE_RESPECT_GITIGNORE and GITIGNORE in names:
+            ignore_file = current_path / GITIGNORE
+            try:
+                if not ignore_file.is_symlink() and ignore_file.stat().st_size <= 1_000_000:
+                    ignores.add(relative_dir, IgnoreRules.from_text(
+                        ignore_file.read_text(encoding='utf-8', errors='ignore')))
+            except OSError:
+                pass
         original_count = len(directories)
-        directories[:] = sorted(name for name in directories if name not in config.excludes
-                                and not (Path(current) / name).is_symlink()
-                                and not (Path(current) / name / 'pyvenv.cfg').is_file())
+        kept = []
+        for name in sorted(directories):
+            child = current_path / name
+            if name in config.excludes or child.is_symlink() or (child / 'pyvenv.cfg').is_file():
+                continue
+            relative = f'{relative_dir}/{name}' if relative_dir else name
+            if ignores.ignored(relative, True):
+                skipped['gitignored'] += 1
+                continue
+            kept.append(name)
+        directories[:] = kept
         skipped['excluded_directories'] += original_count - len(directories)
         for name in sorted(names):
-            path = Path(current) / name
+            path = current_path / name
+            relative = f'{relative_dir}/{name}' if relative_dir else name
             if path.is_symlink():
                 skipped['symlinks'] += 1
                 continue
-            if path.suffix.lower() not in config.allowed_extensions():
+            sniff = path.suffix.lower() not in config.allowed_extensions() and not config.is_manifest(path)
+            if sniff and not config.sniffs(path):
                 skipped['unsupported'] += 1
+                extension = path.suffix.lower() or '(no extension)'
+                # Counts only: never open or retain excluded configuration contents.
+                unsupported_extensions[extension] = unsupported_extensions.get(extension, 0) + 1
+                continue
+            if ignores.ignored(relative, False):
+                skipped['gitignored'] += 1
                 continue
             try:
                 if path.stat().st_size > config.max_file_size:
-                    raise HTTPException(status_code=413, detail="Repository contains an oversized source file")
+                    note('oversized', relative)
+                    continue
                 with path.open('rb') as stream:
                     data = stream.read(config.max_file_size + 1)
-                if len(data) > config.max_file_size:
-                    raise HTTPException(413, 'Source file grew beyond the configured size limit')
-            except OSError as exc:
-                raise HTTPException(422, 'Source folder contains an unreadable source file') from exc
-            total += len(data)
-            if total > settings.MAX_LOCAL_PAYLOAD_BYTES or len(files) >= settings.MAX_LOCAL_FILES:
-                raise HTTPException(status_code=413, detail="Repository exceeds analysis file or byte limits")
+            except OSError:
+                note('unreadable', relative)
+                continue
+            if len(data) > config.max_file_size:
+                note('oversized', relative)
+                continue
+            head = data[:max(HEADER_BYTES, IPXACT_SNIFF_BYTES)].decode('utf-8', errors='ignore')
+            if sniff and not is_ipxact(head[:IPXACT_SNIFF_BYTES]):
+                skipped['unsupported'] += 1
+                extension = path.suffix.lower() or '(no extension)'
+                unsupported_extensions[extension] = unsupported_extensions.get(extension, 0) + 1
+                continue
+            if settings.SOURCE_SKIP_GENERATED and generated_reason(relative, head[:HEADER_BYTES]):
+                note('generated', relative)
+                continue
             try:
                 content = data.decode('utf-8')
             except UnicodeDecodeError:
-                skipped['non_utf8'] += 1
+                note('non_utf8', relative)
                 continue
-            files.append(LocalSourceFile(path=path.relative_to(directory).as_posix(), content=content))
+            total += len(data)
+            if total > settings.MAX_LOCAL_PAYLOAD_BYTES or len(files) >= settings.MAX_LOCAL_FILES:
+                raise HTTPException(status_code=413, detail=(
+                    f"Repository exceeds analysis limits ({settings.MAX_LOCAL_FILES} files, "
+                    f"{settings.MAX_LOCAL_PAYLOAD_BYTES} bytes). Raise MAX_LOCAL_FILES / "
+                    "MAX_LOCAL_PAYLOAD_BYTES in .env.local, add folders to SOURCE_EXCLUDES or "
+                    "analyze a sub-folder."))
+            files.append(LocalSourceFile(path=relative, content=content))
     if not files:
         raise HTTPException(status_code=422, detail="No supported UTF-8 source files found")
     graph = build_graph_from_files(LocalGraphRequest(files=files))
-    graph['metadata'].update(source=source, project_url=project_url, skipped=skipped)
+    graph['metadata'].update(source=source, project_url=project_url, skipped=skipped,
+                             skipped_examples=skipped_examples)
+    graph['metadata']['source_coverage'] = {
+        'configured_extensions': sorted(config.allowed_extensions()),
+        'captured_extensions': sorted({Path(file.path).suffix.lower() for file in files}),
+        'unsupported_extension_counts': dict(sorted(unsupported_extensions.items())),
+        'excluded_directories': sorted(config.excludes),
+        'excluded_directory_contents_inventoried': False,
+        'configuration_contract_analysis': 'not_performed; explicit OpenAPI artifacts are classified separately',
+    }
     return graph
 
 
