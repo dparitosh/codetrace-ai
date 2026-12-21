@@ -29,10 +29,23 @@ def connection_url(value, require_https=True):
     return value
 
 
+LOOPBACK_HOSTS = {'localhost', '127.0.0.1', '::1'}
+
+
 def ai_connection_url(value, require_https=False):
     value = connection_url(value, require_https=False)
-    if value is not None and require_https and urlsplit(value).scheme != 'https':
-        raise ValueError('AI_REQUIRE_HTTPS=true requires an HTTPS AI endpoint; set false to allow HTTP')
+    if value is None:
+        return value
+    parsed = urlsplit(value)
+    if parsed.scheme == 'https':
+        return value
+    # Plain HTTP is only tolerated for a model server on this machine, and only
+    # when AI_REQUIRE_HTTPS is off. Any remote AI endpoint must use HTTPS, so API
+    # keys are never sent in cleartext.
+    if parsed.hostname not in LOOPBACK_HOSTS:
+        raise ValueError('AI endpoints on other hosts must use HTTPS')
+    if require_https:
+        raise ValueError('AI_REQUIRE_HTTPS=true requires an HTTPS AI endpoint; set false to allow local HTTP')
     return value
 
 
