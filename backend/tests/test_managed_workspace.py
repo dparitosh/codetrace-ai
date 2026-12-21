@@ -176,7 +176,7 @@ def test_ollama_answer_requires_real_evidence_citations(managed, monkeypatch):
 
 
 def test_explicit_native_ollama_endpoint_preserves_configured_scheme():
-    for scheme in ('http', 'https'):
+    for url in ('http://127.0.0.1:11434', 'https://models.example/ollama'):
         configured = Settings(_env_file=None, AI_PROVIDER='ollama', AI_MODEL='test',
-                              AI_BASE_URL=f'{scheme}://models.example/ollama', AI_ALLOWED_BASE_URLS=[])
-        assert configured.AI_BASE_URL == f'{scheme}://models.example/ollama'
+                              AI_BASE_URL=url, AI_ALLOWED_BASE_URLS=[])
+        assert configured.AI_BASE_URL == url

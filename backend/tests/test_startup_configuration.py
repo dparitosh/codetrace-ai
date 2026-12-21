@@ -71,14 +71,21 @@ def test_valid_launcher_configuration_preserves_public_json_contract():
     assert not result.stderr
 
 
-@pytest.mark.parametrize('endpoint', ['http://127.0.0.1:1434', 'http://models.example/ollama', 'https://models.example/ollama'])
-def test_ai_allows_http_by_default_without_rewriting_scheme(endpoint):
+@pytest.mark.parametrize('endpoint', ['http://127.0.0.1:1434', 'http://localhost:11434', 'https://models.example/ollama'])
+def test_ai_allows_local_http_by_default_without_rewriting_scheme(endpoint):
     configured = Settings(_env_file=None, AI_PROVIDER='ollama', AI_MODEL='installed',
                           AI_BASE_URL=endpoint, AI_ALLOWED_BASE_URLS=[])
     assert configured.AI_REQUIRE_HTTPS is False and configured.AI_BASE_URL == endpoint
 
 
-@pytest.mark.parametrize('endpoint', ['http://127.0.0.1:1434', 'http://models.example/ollama'])
+@pytest.mark.parametrize('endpoint', ['http://models.example/ollama', 'http://10.0.0.5:11434'])
+def test_remote_ai_endpoint_requires_https_even_when_policy_is_off(endpoint):
+    with pytest.raises(ValidationError, match='AI endpoints on other hosts must use HTTPS'):
+        Settings(_env_file=None, AI_PROVIDER='ollama', AI_MODEL='installed',
+                 AI_BASE_URL=endpoint, AI_ALLOWED_BASE_URLS=[])
+
+
+@pytest.mark.parametrize('endpoint', ['http://127.0.0.1:1434'])
 def test_ai_https_policy_is_explicit_and_names_configuration(endpoint):
     with pytest.raises(ValidationError, match='AI_REQUIRE_HTTPS=true'):
         Settings(_env_file=None, AI_REQUIRE_HTTPS=True, AI_BASE_URL=endpoint, AI_ALLOWED_BASE_URLS=[])

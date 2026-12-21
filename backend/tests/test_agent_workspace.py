@@ -356,16 +356,18 @@ def test_configured_ollama_port_alias_and_embedding_default(monkeypatch):
 
 def test_http_ai_policy_applies_to_session_profiles_without_relaxing_allowlist(monkeypatch):
     monkeypatch.setattr(settings, 'AI_REQUIRE_HTTPS', False)
-    monkeypatch.setattr(settings, 'AI_BASE_URL', 'http://models.example/ollama')
+    monkeypatch.setattr(settings, 'AI_BASE_URL', 'http://127.0.0.1:11434')
     monkeypatch.setattr(settings, 'AI_ALLOWED_BASE_URLS', [])
-    assert AIConnection(base_url='http://models.example/ollama/api/chat').base_url == 'http://models.example/ollama'
+    assert AIConnection(base_url='http://127.0.0.1:11434/api/chat').base_url == 'http://127.0.0.1:11434'
     with pytest.raises(ValueError):
         AIConnection(base_url='http://unregistered.example')
+    with pytest.raises(ValueError, match='other hosts must use HTTPS'):
+        AIConnection(base_url='http://models.example/ollama')
     with pytest.raises(ValueError):
-        AIConnection(base_url='http://user:secret@models.example/ollama')
+        AIConnection(base_url='http://user:secret@127.0.0.1:11434')
     monkeypatch.setattr(settings, 'AI_REQUIRE_HTTPS', True)
     with pytest.raises(ValueError, match='AI_REQUIRE_HTTPS=true'):
-        AIConnection(base_url='http://models.example/ollama')
+        AIConnection(base_url='http://127.0.0.1:11434')
 
 
 def test_agent_session_guard_rechecked_between_tools():
